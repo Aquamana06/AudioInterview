@@ -30,7 +30,9 @@ Vite 開発サーバーから接続する場合、ポート変更時は frontend
 
 FRAM の `task_coverage` は6項目のスコア合計に、0より大きい項目数に応じたボーナス合計を加えます。2項目は+0.05、3項目は+0.10、4項目は+0.20、5項目は+0.20、6項目は+0.40で、全体の上限は1です。0.05でも網羅した項目として数えます。例えば0.1が3項目なら0.40、0.05が4項目でも0.40です。ボーナスは毎ターン再計算し、段階間やターン間で重ねて加算しません。値は `interview/config.yaml` の `scoring.fram_bonuses` で調整します。
 
-通常面談の深さに関する抽出は、1回答につき `reasons`（直接の理由）・`sources`（具体的な組織方針や教育などの源泉）・`values`（本人の価値観・優先基準）・`personal_meanings`（個人的経験と価値観形成のつながり）の最大1分類に限定します。モデルには `depth_classification` の単一分類と根拠を要求し、既存の抽出フィールドへ変換します。曖昧な場合は浅い分類を選ぶよう指示し、複数分類の配列が返った場合も浅い分類だけを保持します。「安全が重要だから」だけでは価値観に格上げしません。作業内容の `practices`、FRAM、イレギュラー情報、深掘り用のフラグは独立して抽出します。質問生成と guide のロジック・プロンプトは変更していません。既に保存された深さや過去の抽出結果は自動では再計算しません。
+通常面談の深さに関する抽出は、1回答につき `reasons`（直接の理由）・`sources`（具体的な組織方針や教育などの源泉）・`values`（本人の価値観・優先基準）・`personal_meanings`（個人的経験と価値観形成のつながり）の最大1分類に限定します。モデルには `depth_classification` の単一分類と根拠を要求し、既存の抽出フィールドへ変換します。曖昧な場合は浅い分類を選ぶよう指示し、複数分類の配列が返った場合も浅い分類だけを保持します。「安全が重要だから」だけでは価値観に格上げしません。作業内容の `practices`、FRAM、イレギュラー情報、深掘り用のフラグは独立して抽出します。既に保存された深さや過去の抽出結果は自動では再計算しません。
+
+セッションの `state.reasons` / `state.sources` / `state.values` / `state.personal_meanings` には各ターンで得られた説明を重複なく蓄積し、JSONの状態保存で引き継ぎます。今回の回答だけを表す `extracted` とは分けて扱い、短い `known_facts` の保持件数にも依存しません。既存の状態は、保存されている `known_facts` から復元できる説明を補います。質問生成には累積内容と `deepest_extracted`・`next_focus` を渡します。通常の深掘りでは、理由が最も深ければ源泉を、源泉まで得られていれば価値観を尋ねる文言を選びます。価値観の次は個人的意味に対応します。取得状況は参考情報として扱い、そのターンの質問方針を優先します。
 
 終了時には回答の抜粋を先に保存し (`memory_record_saved`)、バックグラウンドで要約・記憶を生成します。生成に失敗した場合は抜粋を保持し (`memory_fallback`)、次のバックエンド起動時に再試行します。終了済みで要約がない過去セッションも起動後に復旧します。抜粋の件数・文字数は `db/config.yaml` の `fallback_answers` / `fallback_answer_chars` で設定します。
 
@@ -50,11 +52,15 @@ anchor 終了後も coverage が `0.45` 未満なら網羅性の確認へ、達�
 
 対象業務名の日本語の助詞・空白・半角カタカナの違いを考慮して照合します。業務名のない古い履歴では要約を検索します。意味による検索ではないため、共通する語がない言い換えは照合できない場合があります。参照件数・抜粋量は `interview/config.yaml` の `retrieval` で設定します。検索した対象業務と参照したセッションは `memory_referenced` ログで確認できます。
 
-FRAM `resource` は作業遂行に必要な道具・設備・人員・知識・情報・経験などを対象とし、材料（原料・食材など）は除外します。材料の種類や一覧は尋ねず、今回の話と既知の情報に沿って意味のある観点を一つずつ尋ねます。抽出も同じ定義を使い、材料を挙げただけの回答は `fram_resource` に加点しません。
+FRAMの6要素は定義を大まかな目安とし、直前の質問と対象業務の文脈から関連すると自然に読める説明を広く抽出します。「特にない」「必要ない」「気をつけていない」も該当項目についての回答として記録します。例えば、開始条件への「特にない」は `fram_precondition` に「特別な開始条件はない」、時刻への「決まっていない」は `fram_time` に「決まった実施時刻はない」と記録します。「分からない」は不明であることを記録し、条件がないという意味にはしません。関係する複数項目への抽出も許可しますが、質問されていない項目や本人が述べていない具体的な条件は補いません。配列に記録された回答は既存のcoverage加点対象になります。質問生成では、材料の種類や一覧を求めず、今回の会話に沿って意味のある観点を一つずつ尋ねます。
 
-Transformers の `AutoProcessor` / `AutoModelForMultimodalLM` を使い、`Qwen/Qwen3.6-27B` をローカルで直接実行します。別のサーバーは不要です。RTX 5090（32GB）で Whisper と併用するため、bitsandbytes の4bit NF4・二重量子化で重みを圧縮し、演算は BF16、配置は `cuda:0` に固定します。CPU へは自動退避しません。量子化は `llm/config.yaml` の `quantization` で設定でき、この項目を削除すると非量子化になりますが、27B の BF16 は32GBに収まりません。入力は最大8192トークン、生成は最大2048トークンです。CUDA が使えない場合や入力上限を超えた場合はエラーになります。
+Transformers の `AutoProcessor` / `AutoModelForMultimodalLM` を使い、`meta-models/Muse-Glimmer-30B` をローカルで直接実行します。別のサーバーは不要です。RTX 5090（32GB）で Whisper と併用するため、bitsandbytes の4bit NF4・二重量子化で重みを圧縮し、演算は BF16、配置は `cuda:0` に固定します。CPU へは自動退避しません。量子化は `llm/config.yaml` の `quantization` で設定でき、この項目を削除すると非量子化になりますが、30B の BF16 は32GBに収まりません。入力は最大8192トークン、質問生成は最大2048トークン、JSON抽出・要約は最大4096トークンです。CUDA が使えない場合や入力上限を超えた場合はエラーになります。
 
-API 起動時に Qwen の短い生成と Whisper の無音認識・VAD 初期化を実行し、両方が完了してからリクエストを受け付けます。モデルはウォームアップと通常リクエストで共有し、プロセス終了まで常駐します。初回起動は公式モデル重み（約55GB）のダウンロードと量子化に時間がかかります。以後はダウンロードキャッシュを再利用しますが、プロセス再起動時は読み込み・量子化・ウォームアップを再実行します。起動時にモデルの準備が失敗した場合は API の起動も失敗させます。`/health` の `models.llm.ready` / `models.whisper.ready`、`/api/status` の `ready` で確認できます。Whisper 単独の `python -m whisper.main` も起動時にウォームアップします。
+API 起動時に Muse Glimmer の短い生成と Whisper の無音認識・VAD 初期化を実行し、両方が完了してからリクエストを受け付けます。モデルはウォームアップと通常リクエストで共有し、プロセス終了まで常駐します。初回起動は公式モデル重みのダウンロードと量子化に時間がかかります。以後はダウンロードキャッシュを再利用しますが、プロセス再起動時は読み込み・量子化・ウォームアップを再実行します。起動時にモデルの準備が失敗した場合は API の起動も失敗させます。`/health` の `models.llm.ready` / `models.whisper.ready`、`/api/status` の `ready` で確認できます。Whisper 単独の `python -m whisper.main` も起動時にウォームアップします。
+
+Muse Glimmer の推論量は `llm/config.yaml` の `chat_template_kwargs.reasoning_strength: low` で指定します。通常生成は公式のサンプリング設定（temperature=1.0、top_p=0.95、top_k=64）、JSON生成はサンプリング無効です。Muse の ATEM 出力から `to=user` の本文だけを取り出し、推論過程を質問文やJSONに混ぜません。推論だけで出力上限に達した場合はエラーにします。読み込み・生成は `llm/local_transformers.py` にまとめています。
+
+モデルの配布元は [Meta の公式モデル](https://huggingface.co/meta-models/Muse-Glimmer-30B)、テンプレート仕様は [公式 chat_template.jinja](https://huggingface.co/meta-models/Muse-Glimmer-30B/blob/main/chat_template.jinja) を参照してください。Muse 対応を含む Transformers 5.22.2 以上を使用します。Muse と Whisper の実モデルを使ったGPU使用量・応答品質は未測定です。末尾の Qwen 実測値は旧モデルの参考記録です。
 
 ## 設定
 
@@ -62,7 +68,7 @@ API 起動時に Qwen の短い生成と Whisper の無音認識・VAD 初期化
 
 | ファイル | 調整する値 |
 | --- | --- |
-| `llm/config.yaml` | モデル ID / ローカルパス、デバイス配置、精度・量子化、入力上限、thinking、生成上限・サンプリング |
+| `llm/config.yaml` | モデル ID / ローカルパス、デバイス配置、精度・量子化、入力上限、推論量、生成上限・サンプリング |
 | `whisper/config.yaml` | faster-whisper のモデル、デバイス、計算精度、VAD |
 | `interview/config.yaml` | 履歴件数、終了判定、スコア加点、関連記憶の検索件数 |
 | `db/config.yaml` | DB パス、接続待ち時間、記憶の取得件数 |
@@ -74,6 +80,8 @@ API 起動時に Qwen の短い生成と Whisper の無音認識・VAD 初期化
 
 JSON 出力はスキーマをプロンプトに含めて要求し、応答を JSON として解析します。音声認識 API (`/api/speech/transcribe`、`/api/local/transcribe`) はどちらもローカルの faster-whisper を使用します。
 
+通常面談・初回プロフィール面談の回答後は、質問生成に続けて `interview/question_review.py` が同じLLMで最終確認します。意味が不明・複雑・抽象的で答えにくい文だけを、質問の狙いを保って短く具体的に直します。問題がなければ原文を返し、確認処理が失敗した場合も生成済みの文を使います。回答ごとにLLM呼び出しが1回増えます。確認後にも、過去に答えられなかった質問の聞き直しを防ぐチェックを行います。
+
 SQLite DB の相対パスは `backend/` を基準に解決します。起動時に `db/migrations/` の SQL を適用します。
 
 ユーザーの回答音声をDBと同じ場所の `interviews/{session_id}/audio/` に保存し、終了時に会話全体を `transcript.json` に出力します。音声はSQLiteの `interview_recordings` で発言と紐づけ、表示名とJSON出力状態は `interview_archives` に保存します。過去の終了済み会話や出力に失敗したJSONも起動時に出力します。参照・簡略JSON出力・音声込みの取り出し・DBバックアップのコマンドは [データ保存・取り出しのREADME](../docs/data-storage/README.md) を参照してください。
@@ -82,7 +90,7 @@ SQLite DB の相対パスは `backend/` を基準に解決します。起動時�
 
 - api/: FastAPI ルート、認証、設定、静的フロント配信
 - interview/: インタビュー状態、質問生成、縦断インタビュー
-- llm/: ローカル Qwen クライアントとテキスト前処理
+- llm/: ローカル Transformers クライアントとテキスト前処理
 - whisper/: faster-whisper 音声認識
 - db/: SQLite 接続、migration、参加者の縦断記憶
 

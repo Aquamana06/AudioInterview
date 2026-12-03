@@ -34,8 +34,8 @@ class ConnectivityTests(DatabaseTestCase):
     def setUp(self):
         super().setUp()
         self.client = self.enterContext(TestClient(app))
-        self.enterContext(patch.dict('os.environ', {'LOCAL_LLM_MODEL': 'test/local-qwen'}))
-        self.generate = self.enterContext(patch('llm.local_qwen.generate', side_effect=model_response))
+        self.enterContext(patch.dict('os.environ', {'LOCAL_LLM_MODEL': 'test/local-muse'}))
+        self.generate = self.enterContext(patch('llm.local_transformers.generate', side_effect=model_response))
 
     def request(self, method, path, **kwargs):
         response = self.client.request(method, '/api' + path, **kwargs)

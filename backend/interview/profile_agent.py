@@ -3,6 +3,7 @@ import re
 
 from config import load_config
 from llm.client import complete, complete_json, configured
+from interview.question_review import review_question
 from interview.agent import (ENDINGS, INTERVIEWER_STANCE, UNANSWERED_INSTRUCTION, _history_text,
                              alternate_question, domain_knowledge_context, empty_extraction,
                              repeats_unanswered_point, turn_limit_reached, unanswered_context, unanswered_points)
@@ -28,8 +29,9 @@ PROFILE_SCHEMA = {
         **{field: {"type": "array", "items": {"type": "string"}} for field in PROFILE_FIELDS},
         "wants_to_stop": {"type": "boolean"},
         "unanswered_points": {"type": "array", "items": {"type": "string"}},
+        "unanswered_evidence": {"type": ["string", "null"]},
     },
-    "required": [*PROFILE_FIELDS, "wants_to_stop", "unanswered_points"],
+    "required": [*PROFILE_FIELDS, "wants_to_stop", "unanswered_points", "unanswered_evidence"],
 }
 PROFILE_SCHEMA["properties"]["experience"]["description"] = (
     "現在の仕事を何年・何か月続けているか。本人が明示した期間、または経験年数を答えたくないという意思を記録する。"
@@ -142,6 +144,7 @@ experienceには、今の仕事を続けている年数・月数を、数値と�
             text = ""
     if not text:
         text = OPENINGS[language]
+    text = await review_question(text, user_input)
     if repeats_unanswered_point(text, state):
         text = alternate_question(state, language)
     state["consecutive_questions"] = state.get("consecutive_questions", 0) + 1

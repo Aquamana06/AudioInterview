@@ -38,7 +38,7 @@ class LocalLLMTests(unittest.TestCase):
         client = load('client_under_test', 'llm/client.py')
         self.assertEqual(client.status()['provider'], 'local')
         self.assertTrue(client.configured())
-        self.assertEqual(client.status()['textModel'], 'Qwen/Qwen3.6-27B')
+        self.assertEqual(client.status()['textModel'], 'meta-models/Muse-Glimmer-30B')
         self.assertFalse(client.status()['ready'])
         os.environ['LOCAL_LLM_MODEL'] = ''
         self.assertFalse(client.configured())
@@ -47,11 +47,11 @@ class LocalLLMTests(unittest.TestCase):
         client = load('client_under_test', 'llm/client.py')
         generate = MagicMock(return_value='{"answer": "ok"}')
         schema = {'type': 'object', 'properties': {'answer': {'type': 'string'}}}
-        with patch.dict(sys.modules, {'llm.local_qwen': types.SimpleNamespace(generate=generate)}):
+        with patch.dict(sys.modules, {'llm.local_transformers': types.SimpleNamespace(generate=generate)}):
             result = asyncio.run(client.complete_json('質問', schema))
         self.assertEqual(result, {'answer': 'ok'})
         self.assertIn('"type": "object"', generate.call_args.args[0])
-        self.assertEqual(generate.call_args.args[1], 'Qwen/Qwen3.6-27B')
+        self.assertEqual(generate.call_args.args[1], 'meta-models/Muse-Glimmer-30B')
         self.assertTrue(generate.call_args.kwargs['json_output'])
 
     def test_json_allows_a_complete_markdown_fence_but_does_not_repair_truncated_data(self):
@@ -65,7 +65,7 @@ class LocalLLMTests(unittest.TestCase):
                 asyncio.run(client.complete_json('質問', schema))
 
     def test_json_generation_has_a_separate_output_limit_and_no_sampling(self):
-        local = load('qwen_under_test', 'llm/local_qwen.py')
+        local = load('local_under_test', 'llm/local_transformers.py')
         local._model = MagicMock()
         local._model_id = 'test/model'
         local._processor = MagicMock()
@@ -83,7 +83,7 @@ class LocalLLMTests(unittest.TestCase):
             self.assertTrue(local._model.generate.call_args.kwargs['do_sample'])
 
     def test_generation_reports_a_reached_output_limit(self):
-        local = load('qwen_under_test', 'llm/local_qwen.py')
+        local = load('local_under_test', 'llm/local_transformers.py')
         local._model = MagicMock()
         local._model_id = 'test/model'
         local._processor = MagicMock()
@@ -97,18 +97,53 @@ class LocalLLMTests(unittest.TestCase):
         self.assertIn('max_new_tokens=2', logs.output[0])
         self.assertIn('json_output=True', logs.output[0])
 
+    def test_muse_returns_only_the_user_response_for_text_and_json(self):
+        local = load('local_under_test', 'llm/local_transformers.py')
+        local._model = MagicMock()
+        local._model.config.model_type = 'muse_glimmer'
+        local._model_id = 'meta-models/Muse-Glimmer-30B'
+        local._processor = MagicMock()
+        local._processor.apply_chat_template.return_value.to.return_value.__getitem__.return_value.shape = (1, 3)
+        local._model.generate.return_value = [[1, 2, 3, 4]]
+        for output, expected, json_output in (
+            (' to=user<|message|>担当業務を教えてください。<|eot|>', '担当業務を教えてください。', False),
+            (' to=self<|message|>private reasoning<|eom|><|start|>assistant to=user<|message|>{"role":"設備担当"}<|eot|>', '{"role":"設備担当"}', True),
+        ):
+            with self.subTest(json_output=json_output), \
+                 patch.dict(sys.modules, {'torch': MagicMock(), 'transformers': MagicMock()}):
+                local._processor.decode.return_value = output
+                self.assertEqual(local.generate('質問', local._model_id, json_output=json_output), expected)
+                local._processor.decode.assert_called_with([4], skip_special_tokens=False)
+        self.assertEqual(local._processor.apply_chat_template.call_args.kwargs['reasoning_strength'], 'low')
+
+    def test_muse_rejects_reasoning_without_a_user_response_but_can_warm_up(self):
+        local = load('local_under_test', 'llm/local_transformers.py')
+        local._model = MagicMock()
+        local._model.device = 'cpu'
+        local._model.config.model_type = 'muse_glimmer'
+        local._model_id = 'meta-models/Muse-Glimmer-30B'
+        local._processor = MagicMock()
+        local._processor.apply_chat_template.return_value.to.return_value.__getitem__.return_value.shape = (1, 3)
+        local._model.generate.return_value = [[1, 2, 3, 4]]
+        local._processor.decode.return_value = ' to=self<|message|>private reasoning'
+        with patch.dict(sys.modules, {'torch': MagicMock(), 'transformers': MagicMock()}):
+            with self.assertRaisesRegex(RuntimeError, 'did not generate a response to the user'):
+                local.generate('質問', local._model_id)
+            local.warmup(local._model_id)
+            self.assertTrue(local.is_ready(local._model_id))
+
     def test_cuda_is_required_for_gpu_configuration(self):
-        local = load('qwen_under_test', 'llm/local_qwen.py')
+        local = load('local_under_test', 'llm/local_transformers.py')
         torch = MagicMock()
         torch.cuda.is_available.return_value = False
         with patch.dict(sys.modules, {'torch': torch, 'transformers': MagicMock()}):
             with self.assertRaisesRegex(RuntimeError, 'CUDA is required'):
-                local.generate('質問', 'Qwen/Qwen3.6-27B')
+                local.generate('質問', 'meta-models/Muse-Glimmer-30B')
 
     def test_input_token_limit_prevents_unbounded_gpu_memory_use(self):
-        local = load('qwen_under_test', 'llm/local_qwen.py')
+        local = load('local_under_test', 'llm/local_transformers.py')
         local._model = MagicMock()
-        local._model_id = 'Qwen/Qwen3.6-27B'
+        local._model_id = 'meta-models/Muse-Glimmer-30B'
         local._processor = MagicMock()
         inputs = local._processor.apply_chat_template.return_value.to.return_value
         inputs.__getitem__.return_value.shape = (1, local.CONFIG['max_input_tokens'] + 1)
@@ -118,7 +153,7 @@ class LocalLLMTests(unittest.TestCase):
         local._model.generate.assert_not_called()
 
     def test_generation_caches_model_and_decodes_only_new_tokens(self):
-        local = load('qwen_under_test', 'llm/local_qwen.py')
+        local = load('local_under_test', 'llm/local_transformers.py')
         processor = MagicMock()
         model = MagicMock()
         inputs = MagicMock()
@@ -133,22 +168,23 @@ class LocalLLMTests(unittest.TestCase):
         transformers.AutoProcessor.from_pretrained.return_value = processor
         transformers.AutoModelForMultimodalLM.from_pretrained.return_value = model
         with patch.dict(sys.modules, {'torch': MagicMock(), 'transformers': transformers}):
-            self.assertEqual(local.generate('質問', 'Qwen/Qwen3.6-27B'), '応答')
-            local.generate('次の質問', 'Qwen/Qwen3.6-27B')
+            self.assertEqual(local.generate('質問', 'meta-models/Muse-Glimmer-30B'), '応答')
+            local.generate('次の質問', 'meta-models/Muse-Glimmer-30B')
             with self.assertRaises(RuntimeError):
                 local.generate('質問', 'another-model')
         transformers.AutoModelForMultimodalLM.from_pretrained.assert_called_once_with(
-            'Qwen/Qwen3.6-27B', device_map='cuda:0', dtype='bfloat16',
+            'meta-models/Muse-Glimmer-30B', device_map='cuda:0', dtype='bfloat16',
             quantization_config=transformers.BitsAndBytesConfig.return_value,
         )
         self.assertTrue(transformers.BitsAndBytesConfig.call_args.kwargs['load_in_4bit'])
         self.assertEqual(transformers.BitsAndBytesConfig.call_args.kwargs['bnb_4bit_quant_type'], 'nf4')
         processor.decode.assert_called_with([4, 5], skip_special_tokens=True)
-        self.assertFalse(processor.apply_chat_template.call_args.kwargs['enable_thinking'])
+        self.assertEqual(processor.apply_chat_template.call_args.kwargs['reasoning_strength'], 'low')
+        self.assertNotIn('enable_thinking', processor.apply_chat_template.call_args.kwargs)
         self.assertEqual(model.generate.call_args.kwargs['max_new_tokens'], 2048)
 
     def test_warmup_is_idempotent_and_requests_reuse_the_warmed_model(self):
-        local = load('qwen_under_test', 'llm/local_qwen.py')
+        local = load('local_under_test', 'llm/local_transformers.py')
         local._model = MagicMock()
         local._model.device = 'cuda:0'
         local._model_id = 'test/model'
@@ -172,7 +208,7 @@ class LocalLLMTests(unittest.TestCase):
         self.assertEqual(local._model.generate.call_count, 2)
 
     def test_failed_warmup_remains_retryable(self):
-        local = load('qwen_under_test', 'llm/local_qwen.py')
+        local = load('local_under_test', 'llm/local_transformers.py')
         with patch.object(local, '_generate', side_effect=[RuntimeError('out of memory'), 'ok']) as generate, \
              patch.dict(sys.modules, {'torch': MagicMock()}):
             with self.assertRaisesRegex(RuntimeError, 'out of memory'):

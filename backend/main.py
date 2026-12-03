@@ -27,7 +27,7 @@ from db.database import initialize_database
 from db.archive import recover_archives
 from db.memory import run_memory_recovery
 from llm.client import configured, model as llm_model, status as llm_status
-from llm.local_qwen import warmup as warmup_qwen
+from llm.local_transformers import warmup as warmup_llm
 from interview.diagnostics import configure_logging
 
 
@@ -40,8 +40,8 @@ async def lifespan(_: FastAPI):
     logger = logging.getLogger("uvicorn.error")
     started = time.monotonic()
     if configured():
-        logger.info("Warming Qwen: %s", llm_model())
-        await asyncio.to_thread(warmup_qwen, llm_model())
+        logger.info("Warming local LLM: %s", llm_model())
+        await asyncio.to_thread(warmup_llm, llm_model())
     logger.info("Warming Whisper: %s", routes.local_whisper.model_name)
     await asyncio.to_thread(routes.local_whisper.warmup)
     logger.info("Models ready; startup warmup took %.1fs", time.monotonic() - started)

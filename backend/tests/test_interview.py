@@ -4,11 +4,66 @@ import unittest
 
 import backend_test_support  # Configure the import path and external inference boundary.
 from backend_test_support import irregular_evidence
-from interview.agent import ENDINGS, FRAM_MEANINGS, empty_extraction, initial_state, run_interview_turn, should_end, update_state
+from interview.agent import ENDINGS, FRAM_MEANINGS, _fram_question, empty_extraction, initial_state, run_interview_turn, should_end, update_state
 from interview.profile_agent import CONFIG as PROFILE_CONFIG, run_profile_turn
 
 
 class InterviewTests(unittest.TestCase):
+    def setUp(self):
+        self.review = self.enterContext(patch(
+            "interview.agent.review_question", AsyncMock(side_effect=lambda question, _: question),
+        ))
+        self.enterContext(patch(
+            "interview.profile_agent.review_question", AsyncMock(side_effect=lambda question, _: question),
+        ))
+
+    def test_review_runs_after_generation_and_records_the_final_question(self):
+        draft = "そのとき守りたかったものは何ですか？"
+        final = "そのとき、何が気になっていましたか？"
+        events = []
+
+        async def generate(prompt):
+            events.append("generate")
+            return draft
+
+        async def review(question, answer):
+            events.append("review")
+            self.assertEqual(question, draft)
+            self.assertEqual(answer, "オイルが流れていたので足を止めました")
+            return final
+
+        self.review.side_effect = review
+        with patch("interview.agent.configured", return_value=True), \
+             patch("interview.agent.complete", side_effect=generate):
+            result = asyncio.run(run_interview_turn(
+                initial_state(), "オイルが流れていたので足を止めました", [], "ja", extracted=empty_extraction(),
+            ))
+        self.assertEqual(events, ["generate", "review"])
+        self.assertEqual(result["text"], final)
+        self.assertIn(f"今回の質問: {final}", result["state"]["asked_points"])
+        self.assertNotIn(f"今回の質問: {draft}", result["state"]["asked_points"])
+
+    def test_review_cannot_reintroduce_a_previously_unanswered_question(self):
+        blocked = "その判断を大事にしている理由は何ですか？"
+        state = initial_state()
+        state.update(target_work="設備点検", unanswered_points=[blocked])
+        self.review.return_value = blocked
+        self.review.side_effect = None
+        with patch("interview.agent.configured", return_value=True), \
+             patch("interview.agent.complete", AsyncMock(return_value="その後はどうしましたか？")):
+            result = asyncio.run(run_interview_turn(state, "次は巡回しました", [], "ja", extracted=empty_extraction()))
+        self.assertNotEqual(result["text"], blocked)
+        self.assertNotIn(f"今回の質問: {blocked}", result["state"]["asked_points"])
+
+    def test_fram_questions_put_input_immediately_before_output_when_coverage_is_equal(self):
+        state = initial_state()
+        for expected in ("precondition", "resource", "control", "time", "input", "output"):
+            with self.subTest(expected=expected):
+                self.assertEqual(_fram_question(state, "ja")[0], expected)
+                state["task_coverage_by_fram"][expected] = 0.05
+        state["task_coverage_by_fram"]["output"] = 0
+        self.assertEqual(_fram_question(state, "ja")[0], "output")
+
     def run_dive_turn(self, state, text, **extracted):
         info = {**empty_extraction(), **extracted}
         with patch("interview.agent.extract_turn", AsyncMock(return_value=info)), \
@@ -79,7 +134,7 @@ class InterviewTests(unittest.TestCase):
                                                            extracted=empty_extraction()))
                 self.assertIsNone(result["state"]["deep_dive"])
                 self.assertEqual(result["state"]["unanswered_points"], [question])
-                self.assertIn("別の場面・行動・観点", result["guide"]["guidance"])
+                self.assertIn("同様の質問はそれ以降しない", result["guide"]["guidance"])
                 self.assertNotEqual(result["text"], question)
                 self.assertEqual(result["state"]["resistance_count"], 0)
                 self.assertEqual(initial_state()["unanswered_points"], [])
@@ -102,6 +157,52 @@ class InterviewTests(unittest.TestCase):
             with self.subTest(answer=answer), patch("interview.agent.configured", return_value=False):
                 result = asyncio.run(run_interview_turn(initial_state(), answer, [], "ja", extracted=empty_extraction()))
                 self.assertEqual(result["state"]["unanswered_points"], [])
+
+    def test_old_unanswered_point_does_not_keep_later_answers_in_pressure_reduction(self):
+        question = "そのルーティンで何を守ろうとしているのですか？"
+        state = initial_state()
+        state["target_work"] = "外回り"
+        with patch("interview.agent.configured", return_value=False):
+            first = asyncio.run(run_interview_turn(
+                state, "そこまで考えてないです", [{"role": "system", "content": question}], "ja",
+                extracted=empty_extraction(),
+            ))
+        self.assertIn("圧を下げて", first["guide"]["guidance"])
+
+        # Reproduce the model copying a prior refusal into an ordinary answer.
+        for evidence in (None, "", "そこまで考えてないです"):
+            stale = {**empty_extraction(), "unanswered_points": [question], "unanswered_evidence": evidence}
+            with self.subTest(evidence=evidence), \
+                 patch("interview.agent.configured", return_value=True), \
+                 patch("interview.agent.complete_json", AsyncMock(return_value=stale)), \
+                 patch("interview.agent.complete", AsyncMock(return_value="どなたと作業されましたか？")):
+                result = asyncio.run(run_interview_turn(
+                    first["state"], "工事の人たちの一日の動きを確認したいからです", [], "ja",
+                ))
+            self.assertEqual(result["extracted"]["unanswered_points"], [])
+            self.assertEqual(result["state"]["unanswered_points"], [question])
+            self.assertNotIn("圧を下げて", result["guide"]["guidance"])
+            self.assertIn("fram_focus", result["guide"])
+
+        resumed = self.run_dive_turn(
+            result["state"], "異常があれば他の作業より対応を優先します",
+            deep_dive_opportunity=True, deep_dive_anchor="異常があれば対応を優先",
+        )
+        self.assertEqual(resumed["state"]["deep_dive"]["stage"], "reason")
+        self.assertEqual(resumed["state"]["unanswered_points"], [question])
+
+    def test_current_refusal_evidence_still_interrupts_a_dive_without_matching_keywords(self):
+        state = initial_state()
+        state["target_work"] = "外回り"
+        state["deep_dive"] = {"anchor": "故障対応が優先", "return_target_work": "外回り", "stage": "reason"}
+        question = "故障対応を優先する理由は何ですか？"
+        result = self.run_dive_turn(
+            state, "その話はいまは控えさせてください",
+            unanswered_points=[question], unanswered_evidence="いまは控えさせてください",
+        )
+        self.assertEqual(result["extracted"]["unanswered_points"], [question])
+        self.assertIn("圧を下げて", result["guide"]["guidance"])
+        self.assertIsNone(result["state"]["deep_dive"])
 
     def test_twentieth_answer_ends_even_during_a_dive_or_user_question(self):
         for language in ("ja", "en", "de"):
@@ -286,7 +387,7 @@ class InterviewTests(unittest.TestCase):
         state = initial_state()
         state.update(target_work="ドリンク作り", task_depth=1)
         state["task_coverage_by_fram"] = {"input": 0, "precondition": 0.05, "resource": 0.1,
-                                          "control": 0, "time": 0, "output": 0.05}
+                                          "control": 0.01, "time": 0.01, "output": 0.05}
         state["known_facts"] = ["FRAM resource: ミルク", "FRAM output: 100杯くらい作った"]
         history = [{"role": "system", "content": "他にどんな材料を使いましたか。"},
                    {"role": "user", "content": "ミルク以外は特にありません"}]
@@ -448,7 +549,7 @@ class InterviewTests(unittest.TestCase):
                      patch("interview.agent.complete", AsyncMock(return_value=answer)) as generate:
                     result = asyncio.run(run_interview_turn(state, question, [], "ja", extracted=info))
                 generate.assert_awaited_once()
-                self.assertIn("相手の質問に短く答え", result["guide"]["guidance"])
+                self.assertRegex(result["guide"]["guidance"], r"相手の質問に(?:対して)?(?:短く)?答え")
                 self.assertEqual(result["text"], answer)
                 self.assertEqual(result["stateLabel"], "running")
                 self.assertEqual(result["state"]["irregular_coverage"], coverage)
@@ -465,7 +566,7 @@ class InterviewTests(unittest.TestCase):
                                    irregular_deeper_reasons=["過去の経験から信頼を大切にする"], user_questions=["あえてとは？"])
         self.assertEqual(result["state"]["irregular_coverage"], 0.6)
         self.assertEqual(result["stateLabel"], "running")
-        self.assertIn("相手の質問に短く答え", result["guide"]["guidance"])
+        self.assertRegex(result["guide"]["guidance"], r"相手の質問に(?:対して)?(?:短く)?答え")
 
     def test_explicit_stop_still_takes_priority_over_a_user_question(self):
         result = self.run_dive_turn(initial_state(), "その質問の意味は何ですか？ でももう終了してください。",

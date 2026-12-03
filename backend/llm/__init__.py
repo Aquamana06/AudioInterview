@@ -1,1 +1,1 @@
-"""Local Qwen inference and text pre-processing for the interview API."""
+"""Local Transformers inference and text pre-processing for the interview API."""

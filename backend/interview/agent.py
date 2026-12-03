@@ -4,6 +4,7 @@ from typing import Any
 
 from config import load_config
 from llm.client import complete, complete_json, configured
+from interview.question_review import review_question
 
 
 CONFIG = load_config("interview")
@@ -35,6 +36,10 @@ ARRAY_FIELDS = (
     "signs_of_resistance unanswered_points"
 ).split()
 DEPTH_FIELDS = ("reasons", "sources", "values", "personal_meanings")
+DEPTH_FACT_PREFIXES = {
+    "reasons": "理由: ", "sources": "源泉: ", "values": "価値観: ",
+    "personal_meanings": "個人的意味・価値観の形成背景・真髄: ",
+}
 EXTRACT_ARRAY_FIELDS = tuple(field for field in ARRAY_FIELDS if field not in DEPTH_FIELDS)
 EXTRACT_SCHEMA = {
     "type": "object", "additionalProperties": False,
@@ -54,13 +59,14 @@ EXTRACT_SCHEMA = {
             "required": ["category", "facts"],
         },
         **{key: {"type": "array", "items": {"type": "string"}} for key in EXTRACT_ARRAY_FIELDS},
+        "unanswered_evidence": {"type": ["string", "null"]},
         "wants_to_stop": {"type": "boolean"},
     },
     "required": [
         "target_work", "deep_dive_opportunity", "deep_dive_anchor",
         "deep_dive_needs_clarification", "deep_dive_reason_answered",
         "usual_work",
-        "depth_classification", *EXTRACT_ARRAY_FIELDS, "wants_to_stop",
+        "depth_classification", *EXTRACT_ARRAY_FIELDS, "unanswered_evidence", "wants_to_stop",
     ],
 }
 FRAM_FIELDS = {
@@ -104,13 +110,14 @@ def initial_state() -> dict[str, Any]:
         "deep_dive": None,
         "task_revisit_work": None,
         "unanswered_points": [],
+        **{field: [] for field in DEPTH_FIELDS},
     }
 
 
 def empty_extraction() -> dict[str, Any]:
     return {"target_work": None, "deep_dive_opportunity": False, "deep_dive_anchor": None,
             "deep_dive_needs_clarification": False, "deep_dive_reason_answered": False,
-            "usual_work": False,
+            "usual_work": False, "unanswered_evidence": None,
             **{key: [] for key in ARRAY_FIELDS}, "wants_to_stop": False}
 
 
@@ -126,6 +133,9 @@ UNANSWERED_INSTRUCTION = (
     "unanswered_pointsには、直前の質問に対して『分からない』『そこまで考えていない』"
     "『答えたくない』とされた点を、何についての話か分かる短い文で記録します。"
     "話題全体ではなく答えられなかった点だけに限定し、該当しなければ空配列にします。"
+    "今回の発話にその意思がある場合だけ抽出し、stateや履歴の過去のunanswered_pointsをコピーしないでください。"
+    "unanswered_evidenceには、今回答えられないことを示す直前発話の原文を短く引用し、該当しなければnullにします。"
+    "別の質問に回答している場合は、過去に答えられなかった点が残っていてもunanswered_points=[]、unanswered_evidence=nullです。"
     "『分からないときは資料を確認する』のような対処の説明や、引用・仮定は対象外です。"
     "分からないだけではsigns_of_resistanceにしません。"
 )
@@ -140,6 +150,11 @@ def unanswered_points(info: dict, user_input: str, history: list[dict]) -> list[
         r"|\bI (?:don't|do not) know\b|\bI (?:haven't|have not) thought about\b",
         user_input, re.I,
     )
+    evidence = info.get("unanswered_evidence")
+    current_evidence = isinstance(evidence, str) and bool(evidence.strip()) and evidence.strip() in user_input
+    # A remembered point alone must not interrupt a new, answered turn.
+    if not (current_evidence or direct or info.get("signs_of_resistance")):
+        return []
     if not points and (info.get("signs_of_resistance") or direct):
         points = [next((item["content"] for item in reversed(history)
                         if item["role"] == "system" and not item.get("context")), "直前に尋ねた点")]
@@ -219,10 +234,13 @@ def _normalize_depth_extraction(result: dict) -> dict[str, Any]:
 async def extract_turn(user_input: str, state: dict, history: list[dict]) -> dict[str, Any]:
     if not configured():
         return _fallback_extraction(user_input, history)
-    prompt = f"""あなたは半構造化インタビューの情報抽出器です。直前のインタビュイ発話だけから、明示された情報を抽出してください。FRAM・状況・実践などは独立して抽出できますが、深さ判定の4分類には以下の排他ルールを適用してください。「うん」という相槌や「特にない」も発言として扱いますが、それだけで理由や価値観を推測して補いません。
+    prompt = f"""あなたは半構造化インタビューの情報抽出器です。直前のインタビュイ発話を根拠に、対象業務と直前の質問の文脈も使って情報を抽出してください。FRAMの6要素は関連する内容を広く拾い、深さ判定の4分類には以下の厳格な排他ルールを適用してください。「うん」という相槌や「特にない」も発言として扱いますが、それだけで理由や価値観を推測して補いません。
+【FRAMの6要素は緩やかな関連で抽出】
+各項目は作業を理解するための大まかな観点です。定義への厳密な一致や、明言は求めません。会話の文脈からその観点に関係すると自然に読める内容があれば、短い回答や断片的な説明でも対応する配列に記録してください。定義に完全には一致しないという理由だけで空配列にしないでください。
+「特にない」「必要ない」「意識していない」「気をつけていない」といった回答も、その項目について確認できた情報として記録してください。例えば、作業を始める条件を尋ねて「特にない」と答えた場合は、fram_preconditionに「特別な開始条件はない」と記録し、空配列にしません。同様に「時間は決まっていない」はfram_timeに「決まった実施時刻はない」、「決まった手順はない」はfram_controlに「決まった手順はない」、手順や注意点を尋ねて「特に気をつけていない」はfram_controlに「特に意識している注意点はない」と記録します。「分からない」という回答は、該当項目に「本人には開始条件が分からない」などと不明であることを記録し、「条件がない」という意味に置き換えません。短い回答は直前の質問から何についての回答かを特定し、対応する項目だけに記録してください。質問されていない他の項目まで「ない」「不明」で埋めたり、本人が述べていない具体的な条件を補ったりしないでください。
+「特にない」「気をつけていない」は有無や実態についての回答であり、それだけでunanswered_pointsやsigns_of_resistanceにはしません。
 FRAMの各項目の意味: {json.dumps(FRAM_MEANINGS, ensure_ascii=False)}
-resourceは上記の定義に沿って抽出し、ミルクなどの材料を挙げただけの回答はfram_resourceに抽出しないでください。今回の作業に役立てた実践的な経験はresourceとして、本人が説明したつながりに沿って区別してください。
-preconditionは、開始に必要な事前の行動・確認の完了、開始してよいという判断の条件、前工程や他者の対応待ち、開始を妨げる事情からも抽出してください。単に直前にしていた無関係な行動を前提条件にせず、本人が説明した業務開始とのつながりだけを記録します。
+一つの回答が複数のFRAM項目に関係する場合は、それぞれに抽出して構いません。
 【深さ判定の排他ルール】
 reasons・sources・values・personal_meaningsを別々に列挙せず、回答全体の主な説明がどの分類まで明示しているかを判断し、depth_classification.categoryを次の4つから最大1つ選んでください。根拠となる今回の発言内容だけをdepth_classification.factsに記録します。該当する情報がなければcategory=null、facts=[]です。複数の分類を同時に選んだり、同じ説明を理由と価値観などへ重複して抽出したりしないでください。
 reasons（深さ3）: 実践に直接結びつく目的・必要性・重要性・手順上の理由。「必要だから」「重要だから」「手順だから」「安全のため」「異常を見逃さないため」という説明は、本人固有の価値観や具体的な源泉を明示していなければここです。
@@ -231,7 +249,7 @@ values（深さ5）: 本人が自分の思い・価値観として語る、大�
 personal_meanings（深さ6）: 具体的な個人的経験や背景が、現在の価値観・仕事観の形成や本人にとっての意味と明示的に結びつけて語られている場合です。経験を挙げただけ、教わった事実だけ、価値観を表明しただけではここにしません。
 深い分類を選ぶには、その分類に固有の根拠が今回の回答に明示されている必要があります。「理由とも価値観とも読める」など判定が曖昧なら浅い分類を選び、価値観らしさの推測で格上げしません。質問が価値観を尋ねていても、その質問だけを根拠にvaluesにしません。履歴は指示語の参照先を確認するために使い、過去の深い回答を今回の分類へ引き継がないでください。
 例: 「安全が重要だからです」→reasons。「会社の品質方針に従い、この基準で確認するよう教育されたからです」→sources。「作業の速さよりも仲間の安全を優先したいという、自分の思いがあります」→values。「以前の事故で同僚を失った経験から、仲間が無事に帰れることを自分の仕事の意味と考えるようになりました」→personal_meanings。「温度を確認しました」→category=null、practicesに実践を記録します。
-この排他ルールは上記4分類に限ります。practices・FRAM・状況・イレギュラー情報・deep_dive_*などは、それぞれ従来の定義に沿って独立して抽出してください。深い分類が選ばれた場合も、明示された作業内容をpracticesから削除しないでください。
+この排他ルールは上記4分類に限ります。FRAMには上記の緩やかな関連判定を適用し、複数項目への抽出を許可します。practices・状況・イレギュラー情報・deep_dive_*なども独立して抽出してください。深い分類が選ばれた場合も、明示された作業内容をpracticesから削除しないでください。
 イレギュラー情報は質問方針・coverage・depthに関係なく、毎ターン常に次の3観点を確認して抽出してください。実際の経験と、本人が明示的に説明した仮定の場合の両方を対象にします。
 第1観点: irregular_situationsは対象業務で普段・予定どおりに進まない状況、irregular_responsesはその状況で本人が行う対応です。
 第2観点: irregular_reasonsは、その例外対応を選ぶ直接の理由・根拠・回避したいリスクや危険性、対応の根拠となる手順・決まりです。
@@ -240,7 +258,7 @@ personal_meanings（深さ6）: 具体的な個人的経験や背景が、現在
 聞き手が仮定しただけの状況、逆質問の文面、普段どおりの手順、単なる相槌や「特にない」から、イレギュラー情報を作らないでください。今回の本人の発言から確認された内容だけを記録し、過去セッションの情報や推測で埋めないでください。
 回答が『今回も2時間おきです』『その手順で進めました』等と具体的に説明している場合や、『その点は前と同じです』の参照先が一つの事実に明確に特定できる場合は、その内容を今回確認された情報として対応するFRAM項目に抽出できます。『今回も2時間おきでしたか？』のように一つの具体的な事実を確認する直前の質問への明確な肯定も、その一点の確認として扱います。過去に記録があるだけの場合や、単なる相槌・曖昧な応答の場合には補完しません。確認していない他の条件や理由まで引き継がないでください。
 target_work は今回中心に扱う具体的な業務名です。冒頭の回答で何の業務をしていたかが分かったら記録します。既に対象業務が決まっている場合、比較対象・優先した別の仕事・作業の一部分が話題に出ただけで切り替えないでください。対象業務について新しい指定がなければ null とし、現在の対象業務を維持します。
-signs_of_resistance は、その話題への回答や追及を避けたいという明確な意思が示された場合だけ記録します。『決まっているから』『ルールだから』『そう思ったから』『必要だったから』という説明や、『分からない』だけでは抵抗と判定しません。signs_of_friction は聞き手の誤解・聞き方への訂正や不満を示す場合です。
+signs_of_resistance は、その話題への回答や追及を避けたいという明確な意思が示された場合だけ記録します。『決まっているから』『ルールだから』『そう思ったから』『必要だったから』という説明や、『分からない』だけでは抵抗と判定しません。signs_of_friction は明らかな聞き手への怒りを示す場合です。
 {UNANSWERED_INSTRUCTION}
 usual_work は、今回の対象業務が『いつも通り』『普段と変わらない』と明示された場合、または普段との違いを尋ねた直前の質問に対して『特になかった』と明確に答えた場合だけ true にします。単なる相槌は false です。これだけで過去の手順・時間・資源などが今回も同一だったと補完せず、個別に今回の確認が取れた事実だけをFRAMに抽出します。
 deep_dive_opportunity は、直前の回答に、業務上の選択・優先順位・必要性・重要性・状況に応じた工夫や調整を示す語句や追加情報があり、「なぜそうするのか」「何を手掛かりにそう判断するのか」という、まだ語られていない理由・判断基準・暗黙の前提を尋ねる余地があるときだけ true にしてください。単に詳しく説明できそうな名詞があるだけでは true にしません。理由や判断基準が既に会話で十分説明されている話題も false にします。暗黙知が存在すると断定したり、理由を推測して抽出したりしないでください。
@@ -248,9 +266,10 @@ deep_dive_anchor には、その判断や調整を示す直前発話の短い原
 deep_dive_needs_clarification は、候補の判断や調整の対象が曖昧で、その理由を自然に尋ねる前に「何を優先したのか」等の確認を一問だけ挟む必要がある場合に true にします。既に対象が分かる場合は false にします。
 現在の state.deep_dive がある場合は、新しい話題へ乗り換えず、その anchor について今回の回答で理由・判断基準が明示されたかを deep_dive_reason_answered に記録します。対象の名称や作業内容を説明しただけでは true にしません。この間 deep_dive_opportunity は false にしてください。深掘り中でなければ deep_dive_reason_answered は false にします。
 例: 「他のタスクの方が優先だから」は、何を優先したか不明なら opportunity=true、needs_clarification=true。その確認への「故障対応です」という回答は reason_answered=false。「放置するとラインが止まるためです」という回答は reason_answered=true です。
+user_questions は、直前のユーザー発話が聞き手への質問ならその質問文を記録し、質問でなければ空配列にしてください。
 wants_to_stop は明確な終了意思だけ true です。
 
-現在の state: {json.dumps(state, ensure_ascii=False)}
+現在の state（過去の回答不能点・累積した深さ情報は今回の抽出対象外）: {json.dumps({key: value for key, value in state.items() if key not in ('unanswered_points', *DEPTH_FIELDS)}, ensure_ascii=False)}
 対話履歴: {_history_text(history)}
 直前のインタビュイ発話: {user_input}
 """
@@ -292,6 +311,14 @@ def _update_irregular_evidence(state: dict, info: dict) -> None:
 
 def update_state(state: dict, info: dict) -> dict:
     state["turn_count"] += 1
+    for field, prefix in DEPTH_FACT_PREFIXES.items():
+        # Backfill older saved states before known_facts is truncated.
+        previous = [fact[len(prefix.rstrip()):].strip() for fact in state["known_facts"]
+                    if fact.startswith(prefix.rstrip())]
+        state[field] = list(dict.fromkeys(
+            value.strip() for value in [*state.get(field, []), *previous, *info.get(field, [])]
+            if isinstance(value, str) and value.strip()
+        ))
     state["unanswered_points"] = list(dict.fromkeys([*state.get("unanswered_points", []), *info.get("unanswered_points", [])]))
     state.setdefault("task_coverage_by_fram", {key: 0 for key in FRAM_FIELDS})
     for key in FRAM_FIELDS:
@@ -310,9 +337,8 @@ def update_state(state: dict, info: dict) -> dict:
     if info.get("practices"):
         state["practice_covered"] = True
     for field, prefix in (
-        ("situations", "状況: "), ("practices", "業務上の実践: "), ("reasons", "理由: "),
-        ("sources", "源泉: "), ("values", "価値観: "),
-        ("personal_meanings", "個人的意味・価値観の形成背景・真髄: "),
+        ("situations", "状況: "), ("practices", "業務上の実践: "),
+        *DEPTH_FACT_PREFIXES.items(),
         *IRREGULAR_FACT_PREFIXES.items(),
         ("emotions", "感情・状態: "), ("user_questions", "相手からの確認: "),
     ):
@@ -330,11 +356,10 @@ def update_state(state: dict, info: dict) -> dict:
     state["rapport"] = min(1, state["rapport"] + (CONFIG["scoring"]["information_rapport_increment"] if any(info.get(k) for k in ARRAY_FIELDS if k != "unanswered_points") else 0))
     facts = state["known_facts"]
     depth = 0 if not state["target_work"] else 1
-    for prefix, depth_level in (
-        ("業務上の実践:", 2), ("理由:", 3), ("源泉:", 4), ("価値観:", 5),
-        ("個人的意味・価値観の形成背景・真髄:", 6),
-    ):
-        if any(item.startswith(prefix) for item in facts):
+    if any(item.startswith("業務上の実践:") for item in facts):
+        depth = 2
+    for depth_level, field in enumerate(DEPTH_FIELDS, 3):
+        if state[field]:
             depth = depth_level
     state["task_depth"] = max(state.get("task_depth", 0), depth)
     if state["task_depth"] >= CONFIG["ending"]["high_depth"]:
@@ -359,9 +384,38 @@ def should_end(state: dict) -> bool:
     ))
 
 
+def _depth_progress(state: dict) -> dict:
+    deepest_index = max((index for index, field in enumerate(DEPTH_FIELDS) if state.get(field)), default=-1)
+    deepest = DEPTH_FIELDS[deepest_index] if deepest_index >= 0 else None
+    next_field = DEPTH_FIELDS[deepest_index + 1] if deepest_index + 1 < len(DEPTH_FIELDS) else None
+    return {"task_depth": state["task_depth"],
+            **{field: state.get(field, []) for field in DEPTH_FIELDS},
+            "deepest_extracted": deepest, "next_focus": next_field}
+
+
+def _depth_guidance(state: dict) -> str:
+    progress = _depth_progress(state)
+    guide = (f"今回の対象業務『{state.get('target_work')}』についての、それまでに語られたその業務の本質的な調整行動や判断に関して、その人の仕事の内容や役職など過去に得た情報をふまえて以下の手順でなぜなぜ分析のように深い情報を引き出す．"
+             "まだ得られていない段階へ一段掘り下げる。")
+    if progress["deepest_extracted"] == "reasons":
+        guide += ("『決まっているから』『ルールだから』など手順の説明で止まっているなら、"
+                  "その決まりがなぜ大事なのか、現場でどう守られているか、組織として何を大切にしているのかなど方針レベルの源泉を尋ねる。")
+    elif progress["deepest_extracted"] in ("sources", "values"):
+        guide += "方針やその必要性まで分かっているなら、それを本人が大切にする背景の経験や価値観、仕事や会社への想いを尋ねる。"
+    elif progress["deepest_extracted"] is None:
+        guide += "まず、その具体的な実践や判断を行った理由を尋ねる。"
+    else:
+        guide += "個人的意味まで得られているため、その説明を受け止め、同じ背景を追及しない。"
+    guide += ("既に得られた説明を聞き直さず、今回の発言と対象業務を起点にし、一般論や無関係な人生相談へ広げない。"
+              f"累積した抽出状況で得られている最も深い分類は {progress['deepest_extracted']}、次に尋ねる分類は {progress['next_focus']} です。"
+              "手順・方針・価値観のどこまで分かったかは取得済みの事実とdepthを踏まえ、質問は一度に一つにする。ただし，上べだけのことを聞かないできちんと相手に寄り添うこと")
+    return guide
+
+
 def _fram_question(state: dict, language: str) -> tuple[str, str]:
     scores = state.get("task_coverage_by_fram", {})
-    focus = min(FRAM_FIELDS, key=lambda key: scores.get(key, 0))
+    order = ("precondition", "resource", "control", "time", "input", "output")
+    focus = min(order, key=lambda key: scores.get(key, 0))
     work = state.get("target_work") or {"ja": "その作業", "en": "that task", "de": "diese Arbeit"}[language]
     questions = {
         "ja": {
@@ -463,10 +517,12 @@ def _deep_dive_guidance(state: dict, info: dict, language: str) -> tuple[str | N
             "de": f'Was meinen Sie konkret mit „{anchor}“?',
         }[language]
     else:
-        guide = (f"『{anchor}』という判断・調整と、直前に確認できた対象について、"
-                 "なぜそれを優先する／必要・重要と考える／そのように対応するのか、"
+        guide = (f"『{anchor}』という判断・調整について、"
+                 "なぜそれを優先する／必要・重要と考える／そのように対応するのか、/"
                  "理由を一問だけ尋ねる。既に説明された理由は聞き直さず、"
                  "まだ説明されていない判断の背景に沿って尋ねる。対象の種類や作業手順の具体化だけで終えない。"
+                 "建前と実際の違いや、言い切っていない事情をうかがわせる表現がある場合は、"
+                 "一般的な必要性よりも、その言い方の背景にある実情や事情を一問で尋ねる。"
                  "理由を決めつけず、責める聞き方にしない。この一問への回答後は元の業務の話へ戻る。")
         fallback = {
             "ja": f"「{anchor}」と判断されたのは、どういった理由からですか？",
@@ -544,10 +600,10 @@ async def run_interview_turn(state: dict, user_input: str, history: list[dict], 
     question_fallback = None
     depth_question = False
     if info.get("user_questions"):
-        guide = "相手の質問に対して短く答え、必要なら答えやすい確認を一つする。質問の意図についてなどの質問じゃなく，あなたの1意見を聞かれているなら，素直に思ったことを想像で答える．"
+        guide = "相手の質問に対して答え、必要なら答えやすい確認を一つする。質問の意図についてだったら，直前の質問内容をわかりやすく言い換えて，もしそうじゃなく，あなたの1意見を聞かれているなら，素直に思ったことを想像で答える．"
     elif info["unanswered_points"]:
-        guide = "無理に深掘りせず、同様の質問はそれ以降しないようにし，圧を下げて答えやすい形で会話を進める。"
-        guide += "今回答えられなかった点の言い換えや理由の追及はせず、別の場面・行動・観点を一つ尋ねる。"
+        guide = "無理に深掘りせず、同様の質問はそれ以降しないようにし，インタビューの目的からはそれずに，圧を下げて答えやすい形で会話を進める。"
+        # guide += "今回答えられなかった点の言い換えや理由の追及はせず、別の場面・行動・観点を一つ尋ねる。"
         question_fallback = alternate_question(next_state, language)
     elif revisit_guide:
         guide, question_fallback = revisit_guide, revisit_fallback
@@ -572,12 +628,7 @@ async def run_interview_turn(state: dict, user_input: str, history: list[dict], 
                       "今回の話と過去の情報を踏まえ、文脈に合う観点を一つだけ尋ね、材料の種類や一覧は尋ねない。")
     elif next_state["task_depth"] < CONFIG["ending"]["high_depth"]:
         depth_question = True
-        guide = ("今回の対象業務について、それまでに語られた具体的な実践や判断を一つ選び、その人の仕事の内容や役職など過去に得た情報をふまえて深い情報を引き出す"
-                 "まだ得られていない段階へ一段掘り下げる。『決まっているから』『ルールだから』など手順の説明で止まっているなら、"
-                 "その決まりがなぜ大事なのか、現場でどう守られているか、組織として何を大切にしているのかのうち一つを尋ねる。"
-                 "方針やその必要性まで分かっているなら、それを本人が大切にする背景の経験や価値観、仕事や会社への想いを尋ねる。"
-                 "既に得られた説明を聞き直さず、今回の発言と対象業務を起点にし、一般論や無関係な人生相談へ広げない。"
-                 "手順・方針・価値観のどこまで分かったかは取得済みの事実とdepthを踏まえ、質問は一度に一つにする。ただし，上べだけのことを聞かないできちんと相手に寄り添うこと")
+        guide = _depth_guidance(next_state)
     elif next_state["irregular_coverage"] < CONFIG["ending"]["min_irregular_coverage"]:
         guide, question_fallback = _irregular_question(next_state, language)
     else:
@@ -615,7 +666,7 @@ async def run_interview_turn(state: dict, user_input: str, history: list[dict], 
     prompt = f"""あなたはインタビュアーの業務について教えてもらう，トレーナーの立場兼半構造化インタビューを行う自然な聞き手です。最終的な目的は，safety-IIのレジリエンスエンジニアリングの文脈で，現場の皆さんの日常においてうまく行くようにしている調整を明らかにすること，そして現場の安全管理に役立てるために行っています．{language_name}で次の発話だけを作ってください。
 {INTERVIEWER_STANCE}
 {domain_knowledge_context(task_memory.get('domain_knowledge'))}
-短い1〜2文にし、質問は一度に一つ。監査や尋問のようにせず、相手の実際の仕事とその背景にある理由や仕事に関する価値観を理解してください。
+短い1〜2文にし、質問は一度に一つ。自然な相槌も含めつつ，監査や尋問のようにせず、相手の実際の仕事とその背景にある理由や仕事に関する価値観を理解してください。
 トレーニーとして，対象者の人はすごいんだ，日々難しい仕事をしていて，尊敬するべきものだ，という心づもり，姿勢でいてください．
 質問は原則として、今回の具体的な状況・行動・考え方を本人の言葉で説明できるオープンエンドな形にします。同じだったことや違いがあったことは決めつけないでください。
 一つの疑問文でも、尋ねる内容は一つに絞ります。「手順や必要な知識・経験」のように複数の抽象的な項目をまとめて尋ねないでください。
@@ -625,6 +676,9 @@ framの6要素については，きっかけはなんですかとか処理対象
 対象業務: {next_state.get('target_work')}
 【今回のセッションで分かったこと。別セッションの記憶ではない】
 {json.dumps(next_state['known_facts'][-CONFIG['history']['prompt_facts']:], ensure_ascii=False)}
+【今回のセッションで累積した深さの抽出状況】
+{json.dumps(_depth_progress(next_state), ensure_ascii=False)}
+空配列は未取得です。取得済みの説明は聞き直さず、次に深さを掘り下げるときの参考にしてください。今回の質問方針を優先します。
 【今回のセッションで取得済みのイレギュラー情報】
 {json.dumps(next_state['irregular_evidence'], ensure_ascii=False)}
 【今回のセッション内の既出質問】
@@ -647,6 +701,7 @@ framの6要素については，きっかけはなんですかとか処理対象
         response = dive_fallback or question_fallback or fallback_question(next_state, language)
         if info.get("signs_of_friction"):
             response = {"ja": "失礼しました。", "en": "Sorry about that. ", "de": "Entschuldigung. "}[language] + response
+    response = await review_question(response, user_input)
     if repeats_unanswered_point(response, next_state):
         response = alternate_question(next_state, language)
     is_question = "?" in response or "？" in response or (

@@ -1,20 +1,22 @@
 # モデル ID はローカルディレクトリにも変更可能。
-model: Qwen/Qwen3.6-27B
+model: meta-models/Muse-Glimmer-30B
 device_map: cuda:0
 dtype: bfloat16
-# 27B を Whisper と同じ 32GB GPU に常駐させるため、重みを 4bit に量子化。
+# 30B を Whisper と同じ 32GB GPU で使うため、重みを 4bit に量子化。
 quantization:
   load_in_4bit: true
   bnb_4bit_quant_type: nf4
   bnb_4bit_use_double_quant: true
 max_input_tokens: 8192
-enable_thinking: false
+chat_template_kwargs:
+  # Muse は enable_thinking ではなく reasoning_strength で推論量を指定する。
+  reasoning_strength: low
 generation:
   max_new_tokens: 2048
   do_sample: true
-  temperature: 0.7
-  top_p: 0.8
-  top_k: 20
+  temperature: 1.0
+  top_p: 0.95
+  top_k: 64
 # 要約・構造化抽出は通常の質問文より長いため、別の出力枠を使う。
 json_generation:
   max_new_tokens: 4096

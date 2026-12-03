@@ -1,6 +1,7 @@
 """Resident, serialized local inference, warmed before the API accepts requests."""
 
 import logging
+import re
 from threading import Lock
 from typing import Any
 
@@ -53,7 +54,7 @@ def _generate(prompt: str, model_id: str, *, warming: bool = False, json_output:
         tokenize=True,
         return_dict=True,
         return_tensors="pt",
-        enable_thinking=CONFIG["enable_thinking"],
+        **CONFIG.get("chat_template_kwargs", {}),
     ).to(_model.device)
     if inputs["input_ids"].shape[-1] > CONFIG["max_input_tokens"]:
         raise ValueError("Prompt exceeds max_input_tokens in llm/config.yaml")
@@ -76,6 +77,18 @@ def _generate(prompt: str, model_id: str, *, warming: bool = False, json_output:
             "[llm] Output reached max_new_tokens=%s (json_output=%s); the response may be truncated",
             generation["max_new_tokens"], json_output,
         )
+    if not warming and _model.config.model_type == "muse_glimmer":
+        # Muse emits ATEM recipients, including private reasoning to=self.
+        # Keep the protocol tokens until we have selected the user response.
+        raw = _processor.decode(generated_ids, skip_special_tokens=False)
+        response = re.search(
+            r"(?:\A\s*|<\|start\|>assistant\s+)to=user<\|message\|>"
+            r"(.*?)(?:<\|eot\|>|<\|eom\|>|<\|start\|>|<\|end_of_text\|>|\Z)",
+            raw, re.DOTALL,
+        )
+        if response is None or not response[1].strip():
+            raise RuntimeError("Muse Glimmer did not generate a response to the user within the output limit")
+        return response[1].strip()
     return _processor.decode(generated_ids, skip_special_tokens=True).strip()
 
 

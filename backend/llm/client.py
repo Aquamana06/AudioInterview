@@ -20,7 +20,7 @@ def model() -> str:
 async def complete(prompt: str, *, json_schema: dict[str, Any] | None = None) -> str:
     if not configured():
         raise RuntimeError("Local LLM settings are incomplete")
-    from llm.local_qwen import generate
+    from llm.local_transformers import generate
 
     if json_schema:
         prompt += "\n\n出力は次の JSON Schema に沿う JSON object だけにしてください。余分な説明や Markdown は付けないでください。\n"
@@ -51,7 +51,7 @@ async def complete_json(prompt: str, schema: dict[str, Any]) -> dict:
 
 
 def status() -> dict[str, Any]:
-    from llm.local_qwen import is_ready
+    from llm.local_transformers import is_ready
 
     return {
         "configured": configured(),

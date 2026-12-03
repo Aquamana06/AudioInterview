@@ -87,7 +87,7 @@ class TaskMemoryTests(DatabaseTestCase):
             self.assertEqual(first["state"]["task_revisit_work"], "ダスター交換")
             second = asyncio.run(run_interview_turn(first["state"], "いつも通りです", [], "ja",
                                                    extracted={**empty_extraction(), "usual_work": True}, task_memory=memory))
-            self.assertEqual(second["guide"]["fram_focus"], "input")
+            self.assertEqual(second["guide"]["fram_focus"], "precondition")
             self.assertNotIn("2時間おき", second["text"])
             self.assertNotIn("いつもと違うこと", second["text"])
             self.assertEqual(second["state"]["task_coverage_by_fram"]["time"], 0)
@@ -153,7 +153,7 @@ class TaskMemoryTests(DatabaseTestCase):
              self.assertLogs("audiointerview", level="INFO") as logs:
             result = asyncio.run(_run_turn(state, "はい", [], "ja", memory, session_id="new"))
         self.assertTrue(any('"session_id": "past"' in record for record in logs.output))
-        self.assertEqual(result["guide"]["fram_focus"], "input")
+        self.assertEqual(result["guide"]["fram_focus"], "precondition")
         self.assertIn("不足が最も大きい FRAM 項目", result["guide"]["guidance"])
         self.assertNotIn("前回", result["text"])
         self.assertEqual(result["state"]["target_work"], "ダスター交換")
@@ -292,7 +292,7 @@ class TaskMemoryTests(DatabaseTestCase):
         with patch("interview.agent.configured", return_value=True), \
              patch("interview.agent.complete", AsyncMock(return_value="交換が必要になったきっかけは何でしたか？")) as generate:
             result = asyncio.run(run_interview_turn(state, "交換しました", [], "ja", extracted=empty_extraction()))
-        self.assertEqual(result["guide"]["fram_focus"], "input")
+        self.assertEqual(result["guide"]["fram_focus"], "precondition")
         self.assertFalse(result["guide"]["past_memory_used"])
         self.assertNotIn("過去セッションからの参照情報", generate.call_args.args[0])
 

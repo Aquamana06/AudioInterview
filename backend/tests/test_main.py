@@ -80,16 +80,16 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
              patch.object(main, 'recover_archives', side_effect=lambda: events.append('archive')), \
              patch.object(main, 'configured', return_value=True), \
              patch.object(main, 'llm_model', return_value='test/model'), \
-             patch.object(main, 'warmup_qwen', side_effect=lambda _: events.append('qwen')), \
+             patch.object(main, 'warmup_llm', side_effect=lambda _: events.append('llm')), \
              patch.object(main.routes.local_whisper, 'warmup', side_effect=lambda: events.append('whisper')):
             async with main.lifespan(main.app):
-                self.assertEqual(events, ['archive', 'qwen', 'whisper'])
+                self.assertEqual(events, ['archive', 'llm', 'whisper'])
 
     async def test_failed_warmup_prevents_serving_requests(self):
         with patch.object(main, 'initialize_database'), patch.object(main, 'ensure_admin'), \
              patch.object(main, 'recover_archives'), \
              patch.object(main, 'configured', return_value=True), \
-             patch.object(main, 'warmup_qwen', side_effect=RuntimeError('out of memory')):
+             patch.object(main, 'warmup_llm', side_effect=RuntimeError('out of memory')):
             with self.assertRaisesRegex(RuntimeError, 'out of memory'):
                 async with main.lifespan(main.app):
                     self.fail('Startup must not complete after failed model initialization')

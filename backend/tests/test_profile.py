@@ -18,6 +18,22 @@ def profile_extraction(**overrides):
 
 
 class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.review = self.enterContext(patch(
+            "interview.profile_agent.review_question", AsyncMock(side_effect=lambda question, _: question),
+        ))
+
+    def test_profile_returns_the_reviewed_question(self):
+        final = "普段はどなたと一緒に作業していますか？"
+        self.review.return_value = final
+        self.review.side_effect = None
+        with patch("interview.profile_agent.configured", return_value=True), \
+             patch("interview.profile_agent.complete_json", AsyncMock(return_value=profile_extraction())), \
+             patch("interview.profile_agent.complete", AsyncMock(return_value="複雑な質問")):
+            result = asyncio.run(run_profile_turn(initial_state(), "班で点検しています", [], "ja", {}))
+        self.assertEqual(result["text"], final)
+        self.review.assert_awaited_once_with("複雑な質問", "班で点検しています")
+
     def test_opening_asks_about_work_and_reserves_tenure_for_later(self):
         with patch("interview.profile_agent.configured", return_value=True), \
              patch("interview.profile_agent.complete", AsyncMock(return_value="普段はどんなお仕事をされていますか？")) as generate:
@@ -102,6 +118,20 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(result["state"]["profile_experience_asked"])
         self.assertNotEqual(result["text"], question)
         self.assertIn(question, generate.call_args.args[0])
+
+    def test_old_unanswered_point_is_not_reextracted_from_a_new_profile_answer(self):
+        old_question = "そのお仕事は何年目になりますか？"
+        state = {**initial_state(), "turn_count": 2, "unanswered_points": [old_question],
+                 "profile_experience_asked": True}
+        extracted = profile_extraction(
+            unanswered_points=[old_question], unanswered_evidence="よく分かりません",
+        )
+        with patch("interview.profile_agent.configured", return_value=True), \
+             patch("interview.profile_agent.complete_json", AsyncMock(return_value=extracted)), \
+             patch("interview.profile_agent.complete", AsyncMock(return_value="次は何をされますか？")):
+            result = asyncio.run(run_profile_turn(state, "普段は同じ班の二人と点検をしています", [], "ja", {}))
+        self.assertEqual(result["state"]["unanswered_points"], [old_question])
+        self.assertEqual(result["state"]["turn_count"], 3)
 
     def test_profile_cannot_exceed_the_global_twenty_answer_limit(self):
         state = {**initial_state(), "turn_count": 19}

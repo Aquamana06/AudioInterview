@@ -54,13 +54,13 @@ anchor 終了後も coverage が `0.45` 未満なら網羅性の確認へ、達�
 
 FRAMの6要素は定義を大まかな目安とし、直前の質問と対象業務の文脈から関連すると自然に読める説明を広く抽出します。「特にない」「必要ない」「気をつけていない」も該当項目についての回答として記録します。例えば、開始条件への「特にない」は `fram_precondition` に「特別な開始条件はない」、時刻への「決まっていない」は `fram_time` に「決まった実施時刻はない」と記録します。「分からない」は不明であることを記録し、条件がないという意味にはしません。関係する複数項目への抽出も許可しますが、質問されていない項目や本人が述べていない具体的な条件は補いません。配列に記録された回答は既存のcoverage加点対象になります。質問生成では、材料の種類や一覧を求めず、今回の会話に沿って意味のある観点を一つずつ尋ねます。
 
-Transformers の `AutoProcessor` / `AutoModelForMultimodalLM` を使い、`meta-models/Muse-Glimmer-30B` をローカルで直接実行します。別のサーバーは不要です。RTX 5090（32GB）で Whisper と併用するため、bitsandbytes の4bit NF4・二重量子化で重みを圧縮し、演算は BF16、配置は `cuda:0` に固定します。CPU へは自動退避しません。量子化は `llm/config.yaml` の `quantization` で設定でき、この項目を削除すると非量子化になりますが、30B の BF16 は32GBに収まりません。入力は最大8192トークン、質問生成は最大2048トークン、JSON抽出・要約は最大4096トークンです。CUDA が使えない場合や入力上限を超えた場合はエラーになります。
+Transformers の `AutoProcessor` / `AutoModelForMultimodalLM` を使い、`google/gemma-4-31B-it` をローカルで直接実行します。別のサーバーは不要です。RTX 5090（32GB）で Whisper と併用するため、bitsandbytes の4bit NF4・二重量子化で重みを圧縮し、演算は BF16、配置は `cuda:0` に固定します。CPU へは自動退避しません。量子化は `llm/config.yaml` の `quantization` で設定でき、この項目を削除すると非量子化になりますが、31B の BF16 は32GBに収まりません。入力は最大8192トークン、質問生成は最大2048トークン、JSON抽出・要約は最大4096トークンです。CUDA が使えない場合や入力上限を超えた場合はエラーになります。
 
-API 起動時に Muse Glimmer の短い生成と Whisper の無音認識・VAD 初期化を実行し、両方が完了してからリクエストを受け付けます。モデルはウォームアップと通常リクエストで共有し、プロセス終了まで常駐します。初回起動は公式モデル重みのダウンロードと量子化に時間がかかります。以後はダウンロードキャッシュを再利用しますが、プロセス再起動時は読み込み・量子化・ウォームアップを再実行します。起動時にモデルの準備が失敗した場合は API の起動も失敗させます。`/health` の `models.llm.ready` / `models.whisper.ready`、`/api/status` の `ready` で確認できます。Whisper 単独の `python -m whisper.main` も起動時にウォームアップします。
+API 起動時に Gemma 4 31B IT の短い生成と Whisper の無音認識・VAD 初期化を実行し、両方が完了してからリクエストを受け付けます。モデルはウォームアップと通常リクエストで共有し、プロセス終了まで常駐します。初回起動は公式モデル重みのダウンロードと量子化に時間がかかります。以後はダウンロードキャッシュを再利用しますが、プロセス再起動時は読み込み・量子化・ウォームアップを再実行します。起動時にモデルの準備が失敗した場合は API の起動も失敗させます。`/health` の `models.llm.ready` / `models.whisper.ready`、`/api/status` の `ready` で確認できます。Whisper 単独の `python -m whisper.main` も起動時にウォームアップします。
 
-Muse Glimmer の推論量は `llm/config.yaml` の `chat_template_kwargs.reasoning_strength: low` で指定します。通常生成は公式のサンプリング設定（temperature=1.0、top_p=0.95、top_k=64）、JSON生成はサンプリング無効です。Muse の ATEM 出力から `to=user` の本文だけを取り出し、推論過程を質問文やJSONに混ぜません。推論だけで出力上限に達した場合はエラーにします。読み込み・生成は `llm/local_transformers.py` にまとめています。
+Gemma 4 31B IT は `llm/config.yaml` の `chat_template_kwargs.enable_thinking: false` で思考出力を無効にします。通常生成は temperature=1.0、top_p=0.95、top_k=64、JSON生成はサンプリング無効です。公式プロセッサーの `parse_response` に入力プレフィックスも渡し、最終回答の `content` だけを質問文・JSONとして使います。読み込み・生成は `llm/local_transformers.py` にまとめています。
 
-モデルの配布元は [Meta の公式モデル](https://huggingface.co/meta-models/Muse-Glimmer-30B)、テンプレート仕様は [公式 chat_template.jinja](https://huggingface.co/meta-models/Muse-Glimmer-30B/blob/main/chat_template.jinja) を参照してください。Muse 対応を含む Transformers 5.22.2 以上を使用します。Muse と Whisper の実モデルを使ったGPU使用量・応答品質は未測定です。末尾の Qwen 実測値は旧モデルの参考記録です。
+モデルは [Google の Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) を使用します。以前の26B-A4Bとは別のdenseモデルで、MoE用の変換処理は使いません。公式設定・トークナイザーと通常文・JSONの応答解析を確認しています。31Bのモデル重みを使ったGPU使用量・応答品質は未測定です。末尾の Qwen 実測値は旧モデルの参考記録です。
 
 ## 設定
 

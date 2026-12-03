@@ -1,16 +1,15 @@
 # モデル ID はローカルディレクトリにも変更可能。
-model: meta-models/Muse-Glimmer-30B
+model: google/gemma-4-31B-it
 device_map: cuda:0
 dtype: bfloat16
-# 30B を Whisper と同じ 32GB GPU で使うため、重みを 4bit に量子化。
+# 31B を Whisper と同じ 32GB GPU で使うため、重みを 4bit に量子化。
 quantization:
   load_in_4bit: true
   bnb_4bit_quant_type: nf4
   bnb_4bit_use_double_quant: true
 max_input_tokens: 8192
 chat_template_kwargs:
-  # Muse は enable_thinking ではなく reasoning_strength で推論量を指定する。
-  reasoning_strength: low
+  enable_thinking: false
 generation:
   max_new_tokens: 2048
   do_sample: true

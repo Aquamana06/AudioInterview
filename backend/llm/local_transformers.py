@@ -77,6 +77,13 @@ def _generate(prompt: str, model_id: str, *, warming: bool = False, json_output:
             "[llm] Output reached max_new_tokens=%s (json_output=%s); the response may be truncated",
             generation["max_new_tokens"], json_output,
         )
+    if not warming and _model.config.model_type == "gemma4":
+        # Preserve channel markers while parsing so thinking cannot enter text/JSON.
+        parsed = _processor.parse_response(generated_ids, prefix=inputs["input_ids"][0])
+        content = parsed.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("Gemma 4 did not generate a response within the output limit")
+        return content.strip()
     if not warming and _model.config.model_type == "muse_glimmer":
         # Muse emits ATEM recipients, including private reasoning to=self.
         # Keep the protocol tokens until we have selected the user response.

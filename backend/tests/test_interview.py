@@ -4,11 +4,50 @@ import unittest
 
 import backend_test_support  # Configure the import path and external inference boundary.
 from backend_test_support import irregular_evidence
-from interview.agent import ENDINGS, FRAM_MEANINGS, empty_extraction, initial_state, run_interview_turn, should_end, update_state
+from interview.agent import ENDINGS, FRAM_MEANINGS, _fram_question, empty_extraction, initial_state, run_interview_turn, should_end, update_state
 from interview.profile_agent import CONFIG as PROFILE_CONFIG, run_profile_turn
 
 
 class InterviewTests(unittest.TestCase):
+    def test_model_cannot_hand_the_interviewer_role_to_the_participant(self):
+        state = initial_state()
+        state.update(target_work="現場での窒素置換", task_depth=3)
+        state["task_coverage_by_fram"] = {key: 0.1 for key in state["task_coverage_by_fram"]}
+        with patch("interview.agent.configured", return_value=True), \
+             patch("interview.agent.complete", AsyncMock(return_value="承知いたしました。それでは、次の質問をお願いします。")), \
+             self.assertLogs("audiointerview", level="WARNING"):
+            result = asyncio.run(run_interview_turn(state, "特には", [], "ja", extracted=empty_extraction()))
+        self.assertNotIn("次の質問をお願いします", result["text"])
+        self.assertIn("現場での窒素置換", result["text"])
+        self.assertEqual(result["state"]["target_work"], "現場での窒素置換")
+
+    def test_explaining_a_quoted_role_reversal_is_not_rejected(self):
+        response = "「次の質問をお願いします」という言い方は誤りでした。窒素置換の話に戻ってもよろしいですか？"
+        state = initial_state()
+        state["target_work"] = "現場での窒素置換"
+        with patch("interview.agent.configured", return_value=True), \
+             patch("interview.agent.complete", AsyncMock(return_value=response)):
+            result = asyncio.run(run_interview_turn(state, "どういうこと？", [], "ja", extracted=empty_extraction()))
+        self.assertEqual(result["text"], response)
+
+    def test_fram_questions_put_input_last_when_coverage_is_equal(self):
+        state = initial_state()
+        state["target_work"] = "ダスター交換"
+        for expected in ("precondition", "resource", "control", "time", "output", "input"):
+            with self.subTest(expected=expected):
+                self.assertEqual(_fram_question(state, "ja")[0], expected)
+                state["task_coverage_by_fram"][expected] = 0.05
+        state["task_coverage_by_fram"]["input"] = 0
+        self.assertEqual(_fram_question(state, "ja")[0], "input")
+
+    def test_depth_guidance_names_the_current_target_work(self):
+        state = initial_state()
+        state.update(target_work="ダスター交換", task_depth=2)
+        state["task_coverage_by_fram"] = {key: 0.1 for key in state["task_coverage_by_fram"]}
+        with patch("interview.agent.configured", return_value=False):
+            result = asyncio.run(run_interview_turn(state, "回答", [], "ja", extracted=empty_extraction()))
+        self.assertTrue(result["guide"]["guidance"].startswith("今回の対象業務『ダスター交換』について、"))
+
     def run_dive_turn(self, state, text, **extracted):
         info = {**empty_extraction(), **extracted}
         with patch("interview.agent.extract_turn", AsyncMock(return_value=info)), \
@@ -286,7 +325,7 @@ class InterviewTests(unittest.TestCase):
         state = initial_state()
         state.update(target_work="ドリンク作り", task_depth=1)
         state["task_coverage_by_fram"] = {"input": 0, "precondition": 0.05, "resource": 0.1,
-                                          "control": 0, "time": 0, "output": 0.05}
+                                          "control": 0.01, "time": 0.01, "output": 0.05}
         state["known_facts"] = ["FRAM resource: ミルク", "FRAM output: 100杯くらい作った"]
         history = [{"role": "system", "content": "他にどんな材料を使いましたか。"},
                    {"role": "user", "content": "ミルク以外は特にありません"}]

@@ -14,7 +14,8 @@ from api.auth import (
 )
 from db.database import database, get_state, insert_message, list_messages, new_id, now_iso, public_message, row_dict, update_state
 from db.archive import archive_session_safe, RecordingConflict, recording_for_message, save_recording
-from db.memory import ensure_session_memory, finalize_session, get_session_memory, load_participant_profile, load_task_memory
+from db.memory import (ensure_session_memory, finalize_session, get_session_memory,
+                       load_participant_profile, load_task_memory, release_stale_session_memories)
 from interview.agent import ENDINGS, extract_turn, initial_state, run_interview_turn
 from interview.diagnostics import log_event, log_turn, logger
 from interview.longitudinal import starter as longitudinal_starter
@@ -349,6 +350,7 @@ async def change_password(request: Request, body: dict, account: dict = Depends(
 
 
 async def sessions(account: dict = Depends(require_account)):
+    release_stale_session_memories()
     with database() as connection:
         query = """SELECT s.*, j.status AS memory_status FROM interview_sessions s
                    LEFT JOIN session_memory_jobs j ON j.session_id=s.id"""
@@ -362,6 +364,7 @@ async def sessions(account: dict = Depends(require_account)):
 
 
 def _require_memory_complete(account_id: str) -> None:
+    release_stale_session_memories()
     with database() as connection:
         pending = connection.execute(
             """SELECT 1 FROM interview_sessions s JOIN session_memory_jobs j ON j.session_id=s.id
@@ -389,7 +392,9 @@ async def create_session(body: dict, account: dict = Depends(require_account)):
 
 
 async def get_session(session_id: str, account: dict = Depends(require_account)):
-    return _session_payload(_owned_session(session_id, account))
+    session = _owned_session(session_id, account)
+    release_stale_session_memories()
+    return _session_payload(session)
 
 
 async def start_session(session_id: str, account: dict = Depends(require_account)):

@@ -8,6 +8,8 @@ memory:
   prompt_summaries: 3
   fallback_answers: 12
   fallback_answer_chars: 160
+  # 要約の失敗・中断で次のインタビューを無期限に待たせない。
+  finalize_timeout_seconds: 120
   # 起動時の復旧と稼働中の定期再試行を停止。再開するときだけ true にする。
   recovery_enabled: false
   retry_poll_seconds: 60

@@ -35,7 +35,12 @@ def _load_model(model_id: str) -> None:
                 **quantization, bnb_4bit_compute_dtype=getattr(torch, CONFIG["dtype"]),
             )
         processor = AutoProcessor.from_pretrained(model_id)
-        model = AutoModelForMultimodalLM.from_pretrained(model_id, **options)
+        model_class = AutoModelForMultimodalLM
+        if quantization and type(processor).__name__ == "Gemma4Processor":
+            from llm.gemma_moe import Gemma4NF4ForConditionalGeneration
+
+            model_class = Gemma4NF4ForConditionalGeneration
+        model = model_class.from_pretrained(model_id, **options)
         model.eval()
         _processor, _model, _model_id = processor, model, model_id
     elif _model_id != model_id:

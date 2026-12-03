@@ -8,6 +8,26 @@ from interview.agent import DEPTH_FIELDS, EXTRACT_SCHEMA, extract_turn, initial_
 
 
 class DepthExtractionTests(unittest.TestCase):
+    def test_interviewer_question_is_not_copied_into_the_participants_questions(self):
+        question = "機械を止める際、その判断の参考にすることはありますか？"
+        answer = "上司や仲間と3人以上で相談しながら操作します。"
+        history = [{"role": "system", "content": question}]
+        with patch("interview.agent.configured", return_value=True), \
+             patch("interview.agent.complete_json", AsyncMock(return_value={"user_questions": [question]})):
+            info = asyncio.run(extract_turn(answer, initial_state(), history))
+        self.assertEqual(info["user_questions"], [])
+
+    def test_participant_can_ask_about_a_previous_question(self):
+        question = "判断の参考にすることはありますか？"
+        for answer, questions in (
+            ("どういう意味ですか？", ["どういう意味ですか？"]),
+            (f"『{question}』とはどういう意味ですか？", [question]),
+        ):
+            with self.subTest(answer=answer), patch("interview.agent.configured", return_value=True), \
+                 patch("interview.agent.complete_json", AsyncMock(return_value={"user_questions": questions})):
+                info = asyncio.run(extract_turn(answer, initial_state(), [{"role": "system", "content": question}]))
+            self.assertEqual(info["user_questions"], questions)
+
     def extract(self, result):
         with patch("interview.agent.configured", return_value=True), \
              patch("interview.agent.complete_json", AsyncMock(return_value=result)):

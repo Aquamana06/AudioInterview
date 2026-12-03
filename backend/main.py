@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import os
 import socket
 import sys
 import time
@@ -40,7 +41,7 @@ async def lifespan(_: FastAPI):
     logger = logging.getLogger("uvicorn.error")
     started = time.monotonic()
     if configured():
-        logger.info("Warming Qwen: %s", llm_model())
+        logger.info("Warming local LLM: %s", llm_model())
         await asyncio.to_thread(warmup_qwen, llm_model())
     logger.info("Warming Whisper: %s", routes.local_whisper.model_name)
     await asyncio.to_thread(routes.local_whisper.warmup)
@@ -137,12 +138,33 @@ async def frontend_files(path: str):
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     server = load_config("api")["server"]
     parser = argparse.ArgumentParser(description="AudioInterview API サーバー")
-    parser.add_argument("--host", default=setting("AUDIOINTERVIEW_HOST", server["host"]))
-    parser.add_argument("--port", type=int, default=setting("AUDIOINTERVIEW_PORT", str(server["port"])))
+    parser.add_argument("--profile", choices=["gemma-local"], help="Gemma を専用ポート・DBでローカル検証")
+    parser.add_argument("--host")
+    parser.add_argument("--port", type=int)
     args = parser.parse_args(argv)
+    if args.host is None:
+        args.host = "127.0.0.1" if args.profile else setting("AUDIOINTERVIEW_HOST", server["host"])
+    if args.port is None:
+        try:
+            args.port = 8111 if args.profile else int(setting("AUDIOINTERVIEW_PORT", str(server["port"])))
+        except ValueError:
+            parser.error("--port は整数で指定してください")
     if not 1 <= args.port <= 65535:
         parser.error("--port は 1〜65535 の範囲で指定してください")
     return args
+
+
+def _apply_profile(profile: str | None) -> None:
+    if profile != "gemma-local":
+        return
+    model_path = BACKEND_ROOT / "instance" / "models" / "gemma-4-26B-A4B-it"
+    if not (model_path / "config.json").is_file():
+        print(f"Gemma のモデルが見つかりません: {model_path}\n"
+              "docs/local-gemma.md を確認してモデルを配置してください。", file=sys.stderr)
+        raise SystemExit(1)
+    os.environ["LOCAL_LLM_MODEL"] = str(model_path)
+    os.environ["DATABASE_PATH"] = str(BACKEND_ROOT / "instance" / "gemma-local" / "audiointerview.sqlite3")
+    print(f"Gemma local: {model_path}\n検証用 DB: {os.environ['DATABASE_PATH']}", flush=True)
 
 
 def _port_is_listening(host: str, port: int) -> bool:
@@ -161,6 +183,7 @@ def main(argv: list[str] | None = None) -> None:
               "バックエンドが起動済みの場合は、そのままブラウザから利用できます。\n"
               "再起動する場合は、既存のバックエンドを停止してから起動してください。", file=sys.stderr)
         raise SystemExit(1)
+    _apply_profile(args.profile)
     uvicorn.run(app, host=args.host, port=args.port)
 
 

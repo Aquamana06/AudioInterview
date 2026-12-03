@@ -54,6 +54,30 @@ class EntrypointTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 run.assert_not_called()
 
+    def test_gemma_profile_uses_local_port_even_with_production_environment(self):
+        with patch.dict(os.environ, {"AUDIOINTERVIEW_HOST": "0.0.0.0", "AUDIOINTERVIEW_PORT": "8000"}):
+            args = main.parse_args(["--profile", "gemma-local"])
+        self.assertEqual(args.host, "127.0.0.1")
+        self.assertEqual(args.port, 8111)
+        self.assertEqual(main.parse_args(["--profile", "gemma-local", "--port", "8112"]).port, 8112)
+
+    def test_gemma_profile_keeps_model_and_database_separate(self):
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.object(main, "_port_is_listening", return_value=False), \
+             patch("pathlib.Path.is_file", return_value=True), patch.object(main.uvicorn, "run") as run:
+            main.main(["--profile", "gemma-local"])
+            self.assertEqual(os.environ["LOCAL_LLM_MODEL"], str(main.BACKEND_ROOT / "instance/models/gemma-4-26B-A4B-it"))
+            self.assertEqual(os.environ["DATABASE_PATH"], str(main.BACKEND_ROOT / "instance/gemma-local/audiointerview.sqlite3"))
+        run.assert_called_once_with(main.app, host="127.0.0.1", port=8111)
+
+    def test_missing_gemma_weights_stop_before_startup(self):
+        with patch.object(main, "_port_is_listening", return_value=False), \
+             patch("pathlib.Path.is_file", return_value=False), patch.object(main.uvicorn, "run") as run, \
+             contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                main.main(["--profile", "gemma-local"])
+        run.assert_not_called()
+
 
 class StartupTests(unittest.IsolatedAsyncioTestCase):
     async def test_background_recovery_runs_while_serving_and_stops_at_shutdown(self):

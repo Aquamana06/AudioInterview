@@ -26,6 +26,20 @@ def get_session_memory(connection: sqlite3.Connection, session_id: str) -> dict:
             "status": job["status"] if job else ("ready" if row else "not_started")}
 
 
+def release_stale_session_memories() -> None:
+    """Keep saved excerpts usable when a worker hangs or the server restarts."""
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=CONFIG["finalize_timeout_seconds"])
+    with database() as connection:
+        connection.execute(
+            """UPDATE session_memory_jobs SET status='fallback', updated_at=?
+               WHERE status='pending' AND updated_at<=?
+                 AND session_id IN (SELECT s.id FROM interview_sessions s
+                     JOIN longitudinal_session_summaries m ON m.session_id=s.id
+                     WHERE s.status='ended' AND length(m.summary)>0)""",
+            (now_iso(), cutoff.isoformat(timespec="milliseconds").replace("+00:00", "Z")),
+        )
+
+
 def ensure_session_memory(account_id: str, session_id: str, messages: list[dict]) -> None:
     """Persist a bounded, verbatim record before returning the end response."""
     answers = [item["content"] for item in messages if item["role"] == "user"]
@@ -418,10 +432,22 @@ async def finalize_session(account_id: str, session_id: str, language: str, mess
         with database() as connection:
             if get_session_memory(connection, session_id)["status"] == "ready":
                 return
-        await _finalize_session(account_id, session_id, language, messages)
+        await asyncio.wait_for(
+            _finalize_session(account_id, session_id, language, messages),
+            timeout=CONFIG["finalize_timeout_seconds"],
+        )
     finally:
-        with _finalizing_lock:
-            _finalizing.discard(session_id)
+        # Cancellation (including a timeout or shutdown) is a BaseException.
+        # Always release the UI while retaining the already persisted record.
+        try:
+            with database() as connection:
+                connection.execute(
+                    "UPDATE session_memory_jobs SET status='fallback', updated_at=? WHERE session_id=? AND status='pending'",
+                    (now_iso(), session_id),
+                )
+        finally:
+            with _finalizing_lock:
+                _finalizing.discard(session_id)
 
 
 async def _finalize_session(account_id: str, session_id: str, language: str, messages: list[dict]) -> None:

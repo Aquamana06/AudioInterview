@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from typing import Any
 
@@ -216,13 +217,31 @@ def _normalize_depth_extraction(result: dict) -> dict[str, Any]:
     return info
 
 
+def _current_user_questions(questions: list, user_input: str, history: list[dict]) -> list[str]:
+    if not isinstance(questions, list):
+        return []
+
+    def normalize(text: str) -> str:
+        return re.sub(r"[\s？?。.!！「」『』\"']", "", text)
+
+    interviewer_questions = {
+        normalize(item["content"]) for item in history
+        if item["role"] == "system" and not item.get("context")
+    }
+    current = normalize(user_input)
+    return [question for question in questions if isinstance(question, str) and question.strip()
+            and (normalize(question) not in interviewer_questions or normalize(question) in current)]
+
+
 async def extract_turn(user_input: str, state: dict, history: list[dict]) -> dict[str, Any]:
     if not configured():
         return _fallback_extraction(user_input, history)
-    prompt = f"""あなたは半構造化インタビューの情報抽出器です。直前のインタビュイ発話だけから、明示された情報を抽出してください。FRAM・状況・実践などは独立して抽出できますが、深さ判定の4分類には以下の排他ルールを適用してください。「うん」という相槌や「特にない」も発言として扱いますが、それだけで理由や価値観を推測して補いません。
+    prompt = f"""あなたは半構造化インタビューの情報抽出器です。直前のインタビュイ発話を根拠に、対象業務と直前の質問の文脈も使って情報を抽出してください。FRAMの6要素は関連する内容を広く拾い、深さ判定の4分類には以下の厳格な排他ルールを適用してください。「うん」という相槌や「特にない」も発言として扱いますが、それだけで理由や価値観を推測して補いません。
+【FRAMの6要素は緩やかな関連で抽出】
+各項目は作業を理解するための大まかな観点です。定義への厳密な一致や、明言は求めません。会話の文脈からその観点に関係すると自然に読める内容があれば、短い回答や断片的な説明でも対応する配列に記録してください。定義に完全には一致しないという理由だけで空配列にしないでください。
+「特にない」「必要ない」「意識していない」といった回答も、その項目について確認できた情報として記録してください。例えば、作業を始める条件を尋ねて「特にない」と答えた場合は、fram_preconditionに「特別な開始条件はない」と記録し、空配列にしません。同様に「時間は決まっていない」はfram_timeに「決まった実施時刻はない」、「決まった手順はない」はfram_controlに「決まった手順はない」と記録します。「分からない」という回答は、該当項目に「本人には開始条件が分からない」などと不明であることを記録し、「条件がない」という意味に置き換えません。短い回答は直前の質問から何についての回答かを特定し、対応する項目だけに記録してください。質問されていない他の項目まで「ない」「不明」で埋めたり、本人が述べていない具体的な条件を補ったりしないでください。
 FRAMの各項目の意味: {json.dumps(FRAM_MEANINGS, ensure_ascii=False)}
-resourceは上記の定義に沿って抽出し、ミルクなどの材料を挙げただけの回答はfram_resourceに抽出しないでください。今回の作業に役立てた実践的な経験はresourceとして、本人が説明したつながりに沿って区別してください。
-preconditionは、開始に必要な事前の行動・確認の完了、開始してよいという判断の条件、前工程や他者の対応待ち、開始を妨げる事情からも抽出してください。単に直前にしていた無関係な行動を前提条件にせず、本人が説明した業務開始とのつながりだけを記録します。
+一つの回答が複数のFRAM項目に関係する場合は、それぞれに抽出して構いません。
 【深さ判定の排他ルール】
 reasons・sources・values・personal_meaningsを別々に列挙せず、回答全体の主な説明がどの分類まで明示しているかを判断し、depth_classification.categoryを次の4つから最大1つ選んでください。根拠となる今回の発言内容だけをdepth_classification.factsに記録します。該当する情報がなければcategory=null、facts=[]です。複数の分類を同時に選んだり、同じ説明を理由と価値観などへ重複して抽出したりしないでください。
 reasons（深さ3）: 実践に直接結びつく目的・必要性・重要性・手順上の理由。「必要だから」「重要だから」「手順だから」「安全のため」「異常を見逃さないため」という説明は、本人固有の価値観や具体的な源泉を明示していなければここです。
@@ -231,7 +250,7 @@ values（深さ5）: 本人が自分の思い・価値観として語る、大�
 personal_meanings（深さ6）: 具体的な個人的経験や背景が、現在の価値観・仕事観の形成や本人にとっての意味と明示的に結びつけて語られている場合です。経験を挙げただけ、教わった事実だけ、価値観を表明しただけではここにしません。
 深い分類を選ぶには、その分類に固有の根拠が今回の回答に明示されている必要があります。「理由とも価値観とも読める」など判定が曖昧なら浅い分類を選び、価値観らしさの推測で格上げしません。質問が価値観を尋ねていても、その質問だけを根拠にvaluesにしません。履歴は指示語の参照先を確認するために使い、過去の深い回答を今回の分類へ引き継がないでください。
 例: 「安全が重要だからです」→reasons。「会社の品質方針に従い、この基準で確認するよう教育されたからです」→sources。「作業の速さよりも仲間の安全を優先したいという、自分の思いがあります」→values。「以前の事故で同僚を失った経験から、仲間が無事に帰れることを自分の仕事の意味と考えるようになりました」→personal_meanings。「温度を確認しました」→category=null、practicesに実践を記録します。
-この排他ルールは上記4分類に限ります。practices・FRAM・状況・イレギュラー情報・deep_dive_*などは、それぞれ従来の定義に沿って独立して抽出してください。深い分類が選ばれた場合も、明示された作業内容をpracticesから削除しないでください。
+この排他ルールは上記4分類に限ります。FRAMには上記の緩やかな関連判定を適用し、複数項目への抽出を許可します。practices・状況・イレギュラー情報・deep_dive_*なども独立して抽出してください。深い分類が選ばれた場合も、明示された作業内容をpracticesから削除しないでください。
 イレギュラー情報は質問方針・coverage・depthに関係なく、毎ターン常に次の3観点を確認して抽出してください。実際の経験と、本人が明示的に説明した仮定の場合の両方を対象にします。
 第1観点: irregular_situationsは対象業務で普段・予定どおりに進まない状況、irregular_responsesはその状況で本人が行う対応です。
 第2観点: irregular_reasonsは、その例外対応を選ぶ直接の理由・根拠・回避したいリスクや危険性、対応の根拠となる手順・決まりです。
@@ -257,9 +276,11 @@ wants_to_stop は明確な終了意思だけ true です。
     try:
         result = await complete_json(prompt, EXTRACT_SCHEMA)
         info = _normalize_depth_extraction(result)
+        info["user_questions"] = _current_user_questions(info["user_questions"], user_input, history)
         info["unanswered_points"] = unanswered_points(info, user_input, history)
         return info
     except Exception:
+        logging.getLogger("audiointerview").exception("[llm] Turn extraction failed; using fallback")
         return _fallback_extraction(user_input, history)
 
 
@@ -361,7 +382,8 @@ def should_end(state: dict) -> bool:
 
 def _fram_question(state: dict, language: str) -> tuple[str, str]:
     scores = state.get("task_coverage_by_fram", {})
-    focus = min(FRAM_FIELDS, key=lambda key: scores.get(key, 0))
+    order = ("precondition", "resource", "control", "time", "output", "input")
+    focus = min(order, key=lambda key: scores.get(key, 0))
     work = state.get("target_work") or {"ja": "その作業", "en": "that task", "de": "diese Arbeit"}[language]
     questions = {
         "ja": {
@@ -560,7 +582,7 @@ async def run_interview_turn(state: dict, user_input: str, history: list[dict], 
         guide = (f"対象業務『{next_state.get('target_work')}』について、未取得・不足が最も大きい FRAM 項目"
                  f" {fram_focus} についてを重点的に確認する。質問例: {question_fallback} "
                  "会話で分かっている具体的な作業や現場の言葉に合わせ、既に答えた内容は聞き直さない。"
-                 "環境や設備の状態を推測で決めつけない。別の観点を付け足さない。また，ここでも，framの6要素については，きっかけはなんですかとか処理対象はとか知識や情報はとかそういうダイレクトな聞き方を絶対しないでください．対話履歴の文脈の中で，自然にそれらに関することを引き出すイメージです．")
+                 "環境や設備の状態を推測で決めつけない。別の観点を付け足さない。また，ここでも，framの6要素については，処理対象はとか知識や情報はとかそういうダイレクトな聞き方をしないでください．対話履歴の文脈の中で，自然にそれらに関することを引き出すイメージです．")
         if fram_focus == "precondition":
             guide += (" preconditionを『現場がどんな状態になっている必要がありますか』のように抽象的には尋ねない。"
                       "次の6つを切り口の候補とし、今回の会話に自然につながり、まだ確認していないものを一つだけ選ぶ。"
@@ -572,8 +594,8 @@ async def run_interview_turn(state: dict, user_input: str, history: list[dict], 
                       "今回の話と過去の情報を踏まえ、文脈に合う観点を一つだけ尋ね、材料の種類や一覧は尋ねない。")
     elif next_state["task_depth"] < CONFIG["ending"]["high_depth"]:
         depth_question = True
-        guide = ("今回の対象業務について、それまでに語られた具体的な実践や判断を一つ選び、その人の仕事の内容や役職など過去に得た情報をふまえて深い情報を引き出す"
-                 "まだ得られていない段階へ一段掘り下げる。『決まっているから』『ルールだから』など手順の説明で止まっているなら、"
+        guide = (f"今回の対象業務『{next_state.get('target_work')}』について、それまでに語られた具体的な実践や判断を一つ選び、その人の仕事の内容や役職など過去に得た情報をふまえて以下の手順に従い深い情報を引き出す．"
+                 "まだ得られていない段階へ一段掘り下げる。なぜなぜ分析のように．『決まっているから』『ルールだから』など手順の説明で止まっているなら、"
                  "その決まりがなぜ大事なのか、現場でどう守られているか、組織として何を大切にしているのかのうち一つを尋ねる。"
                  "方針やその必要性まで分かっているなら、それを本人が大切にする背景の経験や価値観、仕事や会社への想いを尋ねる。"
                  "既に得られた説明を聞き直さず、今回の発言と対象業務を起点にし、一般論や無関係な人生相談へ広げない。"
@@ -612,15 +634,15 @@ async def run_interview_turn(state: dict, user_input: str, history: list[dict], 
 
     language_name = {"ja": "日本語", "en": "English", "de": "Deutsch"}[language]
     focus_context = f"今回尋ねるFRAM項目: {fram_focus} = {FRAM_MEANINGS[fram_focus]}。" if fram_focus else ""
-    prompt = f"""あなたはインタビュアーの業務について教えてもらう，トレーナーの立場兼半構造化インタビューを行う自然な聞き手です。最終的な目的は，safety-IIのレジリエンスエンジニアリングの文脈で，現場の皆さんの日常においてうまく行くようにしている調整を明らかにすること，そして現場の安全管理に役立てるために行っています．{language_name}で次の発話だけを作ってください。
+    prompt = f"""あなたはインタビュイの業務について教えてもらう，トレーニーの立場兼半構造化インタビューを行う自然な聞き手です。最終的な目的は，safety-IIのレジリエンスエンジニアリングの文脈で，現場の皆さんの日常においてうまく行くようにしている調整を明らかにすること，そして現場の安全管理に役立てるために行っています．{language_name}で次の発話だけを作ってください。
 {INTERVIEWER_STANCE}
 {domain_knowledge_context(task_memory.get('domain_knowledge'))}
 短い1〜2文にし、質問は一度に一つ。監査や尋問のようにせず、相手の実際の仕事とその背景にある理由や仕事に関する価値観を理解してください。
-トレーニーとして，対象者の人はすごいんだ，日々難しい仕事をしていて，尊敬するべきものだ，という心づもり，姿勢でいてください．
+トレーニーになったつもりで，対象者の人はすごいんだ，日々難しい仕事をしていて，尊敬するべきものだ，という心づもり，姿勢でいてください．
 質問は原則として、今回の具体的な状況・行動・考え方を本人の言葉で説明できるオープンエンドな形にします。同じだったことや違いがあったことは決めつけないでください。
 一つの疑問文でも、尋ねる内容は一つに絞ります。「手順や必要な知識・経験」のように複数の抽象的な項目をまとめて尋ねないでください。
 対象業務の名前や会話に出た言葉を使って、その場面を思い出して答えられる短い質問にします。「改めて業務そのものについて」のような長い前置きは省きます。
-framの6要素については，きっかけはなんですかとか処理対象はとか知識や情報はとかそういうダイレクトな聞き方を絶対しないでください．対話履歴の文脈の中で，自然にそれらに関することを引き出すイメージです．
+framの6要素については，処理対象はとか知識や情報はとかそういうダイレクトな聞き方を絶対しないでください．対話履歴の文脈の中で，自然にそれらに関することを引き出すイメージです．
 {memory_context}
 対象業務: {next_state.get('target_work')}
 【今回のセッションで分かったこと。別セッションの記憶ではない】
@@ -642,6 +664,10 @@ framの6要素については，きっかけはなんですかとか処理対象
     try:
         response = (await complete(prompt)).strip() if configured() else ""
     except Exception:
+        logging.getLogger("audiointerview").exception("[llm] Interview generation failed; using fallback")
+        response = ""
+    if re.search(r"(?:^|[。！？!?\n])\s*(?:(?:それでは|では)[、,\s]*)?(?:次の|続きの)質問[^。！？!?\n]{0,15}(?:お願いします|お願いいたします|どうぞ|してください|お聞かせください)[。！!\s]*$", response):
+        logging.getLogger("audiointerview").warning("[llm] Rejected interviewer role reversal: %s", response)
         response = ""
     if not response:
         response = dive_fallback or question_fallback or fallback_question(next_state, language)

@@ -221,6 +221,30 @@ class APITests(DatabaseTestCase):
         self.login()
         self.session()
 
+    def test_stale_pending_memory_is_released_by_polling_even_with_recovery_disabled(self):
+        self.login()
+        session_id = self.session()
+        self.client.post(f"/api/sessions/{session_id}/end")
+        before = self.client.get(f"/api/sessions/{session_id}").json()
+        with database() as connection:
+            connection.execute("UPDATE session_memory_jobs SET updated_at='2000-01-01T00:00:00Z' WHERE session_id=?", (session_id,))
+        after = self.client.get(f"/api/sessions/{session_id}").json()
+        self.assertEqual(after["memory"]["status"], "fallback")
+        self.assertEqual(after["memory"]["summary"], before["memory"]["summary"])
+        self.assertEqual(after["messages"], before["messages"])
+        self.session()
+
+    def test_stale_pending_memory_does_not_block_creation_or_session_listing(self):
+        self.login()
+        session_id = self.session()
+        self.client.post(f"/api/sessions/{session_id}/end")
+        for action in (lambda: self.session(), lambda: self.client.get("/api/sessions")):
+            with database() as connection:
+                connection.execute("UPDATE session_memory_jobs SET status='pending', updated_at='2000-01-01T00:00:00Z' WHERE session_id=?", (session_id,))
+            action()
+            with database() as connection:
+                self.assertEqual(connection.execute("SELECT status FROM session_memory_jobs WHERE session_id=?", (session_id,)).fetchone()[0], "fallback")
+
     def test_unexpected_finalization_failure_releases_pending_state(self):
         self.login()
         session_id = self.session()

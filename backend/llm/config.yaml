@@ -19,3 +19,5 @@ generation:
 json_generation:
   max_new_tokens: 4096
   do_sample: false
+  # トークン数だけでは長時間の生成を防げないため、時間も制限する。
+  max_time: 90

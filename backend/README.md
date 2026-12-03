@@ -17,6 +17,10 @@ FastAPI アプリ、インタビュー処理、LLM 接続、Local Whisper、SQLi
 
 Vite 開発サーバーから接続する場合、ポート変更時は frontend/vite.config.ts の proxy 接続先も同じポートに変更してください。
 
+Gemma 4 26B-A4B のローカル検証は `uv run main.py --profile gemma-local` で起動します。
+専用の 8111 番ポートと検証用 DB を使います。フロントエンドでは `npm run dev:gemma` を実行します。
+詳しくは [ローカル検証手順](../docs/local-gemma.md) を参照してください。
+
 バックエンドは1つだけ起動します。`main.py` は起動先ポートを事前確認し、既に使われていればモデルを読み込む前に終了します。起動済みのサーバーをそのまま利用する場合は、追加で `uv run main.py` を実行する必要はありません。
 
 起動したターミナルの標準出力に、時刻・セッション ID 付きの `[interview]` ログを自動表示します。`uvicorn main:app` で起動した場合も同じです。

@@ -55,6 +55,47 @@ class MemoryTests(DatabaseTestCase):
         self.assertEqual(self.record()["status"], "fallback")
         self.assertIn("ダスターを交換しました", self.record()["summary"])
 
+    def test_timeout_preserves_answers_releases_pending_and_allows_retry(self):
+        messages = self.ended_session()
+
+        async def stalled(*args):
+            await asyncio.Event().wait()
+
+        with patch.dict(CONFIG, {"finalize_timeout_seconds": 0.01}), \
+             patch("db.memory.configured", return_value=True), \
+             patch("db.memory.complete_json", AsyncMock(side_effect=stalled)):
+            with self.assertRaises(TimeoutError):
+                asyncio.run(finalize_session("admin", "memory_test", "ja", messages))
+        self.assertEqual(self.record()["status"], "fallback")
+        self.assertIn("ダスターを交換しました", self.record()["summary"])
+        with patch("db.memory.configured", return_value=True), \
+             patch("db.memory.complete_json", AsyncMock(return_value={"summary": "再試行で保存", "nodes": [], "edges": []})):
+            asyncio.run(finalize_session("admin", "memory_test", "ja", messages))
+        self.assertEqual(self.record(), {"summary": "再試行で保存", "status": "ready"})
+
+    def test_cancelled_finalization_releases_pending_without_losing_messages(self):
+        messages = self.ended_session()
+
+        async def scenario():
+            started = asyncio.Event()
+
+            async def stalled(*args):
+                started.set()
+                await asyncio.Event().wait()
+
+            with patch("db.memory.configured", return_value=True), \
+                 patch("db.memory.complete_json", AsyncMock(side_effect=stalled)):
+                task = asyncio.create_task(finalize_session("admin", "memory_test", "ja", messages))
+                await started.wait()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        asyncio.run(scenario())
+        self.assertEqual(self.record()["status"], "fallback")
+        with database() as connection:
+            self.assertEqual(list_messages(connection, "memory_test"), messages)
+
     def test_invalid_memory_update_rolls_back_without_losing_excerpts(self):
         messages = self.ended_session()
         for update in ({"summary": ""}, {"summary": "要約", "nodes": [None]}):

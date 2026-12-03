@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:gemma": "vite --mode gemma-local --host 127.0.0.1 --port 5174 --strictPort",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "manual:generate": "node scripts/generate-manual.mjs",

@@ -18,21 +18,14 @@ def profile_extraction(**overrides):
 
 
 class ProfileTests(unittest.TestCase):
-    def setUp(self):
-        self.review = self.enterContext(patch(
-            "interview.profile_agent.review_question", AsyncMock(side_effect=lambda question, _: question),
-        ))
-
-    def test_profile_returns_the_reviewed_question(self):
-        final = "普段はどなたと一緒に作業していますか？"
-        self.review.return_value = final
-        self.review.side_effect = None
+    def test_profile_returns_the_generated_question(self):
+        question = "普段はどなたと一緒に作業していますか？"
         with patch("interview.profile_agent.configured", return_value=True), \
              patch("interview.profile_agent.complete_json", AsyncMock(return_value=profile_extraction())), \
-             patch("interview.profile_agent.complete", AsyncMock(return_value="複雑な質問")):
+             patch("interview.profile_agent.complete", AsyncMock(return_value=question)) as generate:
             result = asyncio.run(run_profile_turn(initial_state(), "班で点検しています", [], "ja", {}))
-        self.assertEqual(result["text"], final)
-        self.review.assert_awaited_once_with("複雑な質問", "班で点検しています")
+        self.assertEqual(result["text"], question)
+        generate.assert_awaited_once()
 
     def test_opening_asks_about_work_and_reserves_tenure_for_later(self):
         with patch("interview.profile_agent.configured", return_value=True), \

@@ -9,48 +9,23 @@ from interview.profile_agent import CONFIG as PROFILE_CONFIG, run_profile_turn
 
 
 class InterviewTests(unittest.TestCase):
-    def setUp(self):
-        self.review = self.enterContext(patch(
-            "interview.agent.review_question", AsyncMock(side_effect=lambda question, _: question),
-        ))
-        self.enterContext(patch(
-            "interview.profile_agent.review_question", AsyncMock(side_effect=lambda question, _: question),
-        ))
-
-    def test_review_runs_after_generation_and_records_the_final_question(self):
-        draft = "そのとき守りたかったものは何ですか？"
-        final = "そのとき、何が気になっていましたか？"
-        events = []
-
-        async def generate(prompt):
-            events.append("generate")
-            return draft
-
-        async def review(question, answer):
-            events.append("review")
-            self.assertEqual(question, draft)
-            self.assertEqual(answer, "オイルが流れていたので足を止めました")
-            return final
-
-        self.review.side_effect = review
+    def test_generated_question_is_returned_and_recorded(self):
+        question = "そのとき、何が気になっていましたか？"
         with patch("interview.agent.configured", return_value=True), \
-             patch("interview.agent.complete", side_effect=generate):
+             patch("interview.agent.complete", AsyncMock(return_value=question)) as generate:
             result = asyncio.run(run_interview_turn(
                 initial_state(), "オイルが流れていたので足を止めました", [], "ja", extracted=empty_extraction(),
             ))
-        self.assertEqual(events, ["generate", "review"])
-        self.assertEqual(result["text"], final)
-        self.assertIn(f"今回の質問: {final}", result["state"]["asked_points"])
-        self.assertNotIn(f"今回の質問: {draft}", result["state"]["asked_points"])
+        generate.assert_awaited_once()
+        self.assertEqual(result["text"], question)
+        self.assertIn(f"今回の質問: {question}", result["state"]["asked_points"])
 
-    def test_review_cannot_reintroduce_a_previously_unanswered_question(self):
+    def test_generation_cannot_repeat_a_previously_unanswered_question(self):
         blocked = "その判断を大事にしている理由は何ですか？"
         state = initial_state()
         state.update(target_work="設備点検", unanswered_points=[blocked])
-        self.review.return_value = blocked
-        self.review.side_effect = None
         with patch("interview.agent.configured", return_value=True), \
-             patch("interview.agent.complete", AsyncMock(return_value="その後はどうしましたか？")):
+             patch("interview.agent.complete", AsyncMock(return_value=blocked)):
             result = asyncio.run(run_interview_turn(state, "次は巡回しました", [], "ja", extracted=empty_extraction()))
         self.assertNotEqual(result["text"], blocked)
         self.assertNotIn(f"今回の質問: {blocked}", result["state"]["asked_points"])

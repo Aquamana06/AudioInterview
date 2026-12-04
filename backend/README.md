@@ -80,7 +80,7 @@ Gemma 4 31B IT は `llm/config.yaml` の `chat_template_kwargs.enable_thinking: 
 
 JSON 出力はスキーマをプロンプトに含めて要求し、応答を JSON として解析します。音声認識 API (`/api/speech/transcribe`、`/api/local/transcribe`) はどちらもローカルの faster-whisper を使用します。
 
-通常面談・初回プロフィール面談の回答後は、質問生成に続けて `interview/question_review.py` が同じLLMで最終確認します。意味が不明・複雑・抽象的で答えにくい文だけを、質問の狙いを保って短く具体的に直します。問題がなければ原文を返し、確認処理が失敗した場合も生成済みの文を使います。回答ごとにLLM呼び出しが1回増えます。確認後にも、過去に答えられなかった質問の聞き直しを防ぐチェックを行います。
+通常面談・初回プロフィール面談では、生成した質問に対して、過去に答えられなかった質問の聞き直しを防ぐチェックを行います。
 
 SQLite DB の相対パスは `backend/` を基準に解決します。起動時に `db/migrations/` の SQL を適用します。
 

@@ -4,7 +4,6 @@ from typing import Any
 
 from config import load_config
 from llm.client import complete, complete_json, configured
-from interview.question_review import review_question
 
 
 CONFIG = load_config("interview")
@@ -701,7 +700,6 @@ framの6要素については，きっかけはなんですかとか処理対象
         response = dive_fallback or question_fallback or fallback_question(next_state, language)
         if info.get("signs_of_friction"):
             response = {"ja": "失礼しました。", "en": "Sorry about that. ", "de": "Entschuldigung. "}[language] + response
-    response = await review_question(response, user_input)
     if repeats_unanswered_point(response, next_state):
         response = alternate_question(next_state, language)
     is_question = "?" in response or "？" in response or (

@@ -1,10 +1,11 @@
 import asyncio
+import copy
 import itertools
 import unittest
 from unittest.mock import AsyncMock, patch
 
 import backend_test_support  # Configure the import path and inference boundary.
-from interview.agent import DEPTH_FIELDS, EXTRACT_SCHEMA, extract_turn, initial_state, update_state
+from interview.agent import DEPTH_FIELDS, EXTRACT_SCHEMA, empty_extraction, extract_turn, initial_state, update_state
 
 
 class DepthExtractionTests(unittest.TestCase):
@@ -12,6 +13,45 @@ class DepthExtractionTests(unittest.TestCase):
         with patch("interview.agent.configured", return_value=True), \
              patch("interview.agent.complete_json", AsyncMock(return_value=result)):
             return asyncio.run(extract_turn("今回の回答", initial_state(), []))
+
+    def test_empty_object_restores_defaults_without_inventing_fallback_facts(self):
+        self.assertEqual(EXTRACT_SCHEMA["required"], [])
+        self.assertEqual(self.extract({}), empty_extraction())
+
+    def test_omitted_defaults_preserve_extraction_and_interview_state(self):
+        for populated in (
+            {"target_work": "設備点検", "fram_precondition": ["特別な開始条件はない"],
+             "practices": ["温度を確認"], "deep_dive_opportunity": True,
+             "deep_dive_anchor": "品質への影響を避けたい"},
+            {"depth_classification": {"category": "reasons", "facts": ["事故を防ぐため"]},
+             "irregular_situations": ["異常な温度"], "irregular_responses": ["停止"],
+             "irregular_reasons": ["事故を防ぐため"], "deep_dive_reason_answered": True},
+            {"usual_work": True},
+            {"wants_to_stop": True},
+        ):
+            with self.subTest(populated=populated):
+                dense = {key: value for key, value in empty_extraction().items() if key not in DEPTH_FIELDS}
+                dense["depth_classification"] = {"category": None, "facts": []}
+                dense.update(populated)
+                sparse_info, dense_info = self.extract(populated), self.extract(dense)
+                self.assertEqual(sparse_info, dense_info)
+                state = initial_state()
+                state["target_work"] = "設備点検"
+                self.assertEqual(update_state(copy.deepcopy(state), sparse_info),
+                                 update_state(copy.deepcopy(state), dense_info))
+
+    def test_sparse_refusal_preserves_unanswered_evidence(self):
+        question = "開始条件は何ですか？"
+        result = {"fram_precondition": ["本人には開始条件が分からない"],
+                  "unanswered_points": ["開始条件"], "unanswered_evidence": "分かりません"}
+        with patch("interview.agent.configured", return_value=True), \
+             patch("interview.agent.complete_json", AsyncMock(return_value=result)):
+            info = asyncio.run(extract_turn("分かりません", initial_state(),
+                                          [{"role": "system", "content": question}]))
+        self.assertEqual(info["unanswered_points"], ["開始条件"])
+        self.assertEqual(info["unanswered_evidence"], "分かりません")
+        self.assertEqual(info["fram_precondition"], result["fram_precondition"])
+        self.assertFalse(info["signs_of_resistance"])
 
     def test_schema_requests_one_category_instead_of_parallel_depth_arrays(self):
         for field in DEPTH_FIELDS:

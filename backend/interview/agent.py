@@ -61,12 +61,8 @@ EXTRACT_SCHEMA = {
         "unanswered_evidence": {"type": ["string", "null"]},
         "wants_to_stop": {"type": "boolean"},
     },
-    "required": [
-        "target_work", "deep_dive_opportunity", "deep_dive_anchor",
-        "deep_dive_needs_clarification", "deep_dive_reason_answered",
-        "usual_work",
-        "depth_classification", *EXTRACT_ARRAY_FIELDS, "unanswered_evidence", "wants_to_stop",
-    ],
+    # Missing fields are restored by empty_extraction() during normalization.
+    "required": [],
 }
 FRAM_FIELDS = {
     "input": "fram_input", "precondition": "fram_precondition", "resource": "fram_resource",
@@ -206,7 +202,7 @@ def _fallback_extraction(text: str, history: list[dict] | None = None) -> dict[s
 
 
 def _normalize_depth_extraction(result: dict) -> dict[str, Any]:
-    """Map one depth classification into the existing interview fields."""
+    """Restore omitted defaults and map depth classification to existing fields."""
     info = {**empty_extraction(), **result}
     classification = info.pop("depth_classification", None)
 
@@ -267,6 +263,11 @@ deep_dive_needs_clarification は、候補の判断や調整の対象が曖昧�
 例: 「他のタスクの方が優先だから」は、何を優先したか不明なら opportunity=true、needs_clarification=true。その確認への「故障対応です」という回答は reason_answered=false。「放置するとラインが止まるためです」という回答は reason_answered=true です。
 user_questions は、直前のユーザー発話が聞き手への質問ならその質問文を記録し、質問でなければ空配列にしてください。
 wants_to_stop は明確な終了意思だけ true です。
+
+【JSONの出力形式】
+上記の全項目を毎回判定したうえで、値が空配列・false・nullになる項目はキーごと省略してください。省略した項目は受信側で空配列・false・nullに補います。
+depth_classificationは該当する分類も根拠もなければ項目全体を省略し、該当する場合はcategoryとfactsを両方出力してください。出力対象が一つもなければ{{}}を返してください。
+「特にない」「分からない」など、上記ルールで記録する回答内容そのものは省略しないでください。省略は出力形式だけのルールであり、FRAM・深さ分類・イレギュラー情報・回答不能点などの抽出基準は変えません。
 
 現在の state（過去の回答不能点・累積した深さ情報は今回の抽出対象外）: {json.dumps({key: value for key, value in state.items() if key not in ('unanswered_points', *DEPTH_FIELDS)}, ensure_ascii=False)}
 対話履歴: {_history_text(history)}
